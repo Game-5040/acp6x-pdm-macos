@@ -1,5 +1,8 @@
 # macOS 的 ACP6x PDM 内置麦克风驱动
 
+
+> **不想自己编译：** 下载 [`acp6x-pdm-1.0.0.zip`](https://github.com/Game-5040/acp6x-pdm-macos/releases/download/v1.0.0/acp6x-pdm-1.0.0.zip)，内含 `ACPCapture.kext`、`ACPMicPlugin.driver` 与安装说明 `INSTALL.md`。
+
 [English](README.md) | **简体中文**
 
 给 Ryzen 笔记本上那颗挂在 **AMD ACP6x / ACP6.3（Pink Sardine 世代）** 上的 **PDM 数字麦克风阵列**写的 macOS 驱动。分两层：

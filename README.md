@@ -1,5 +1,8 @@
 # ACP6x PDM Microphone for macOS
 
+
+> **Prebuilt binaries:** [`acp6x-pdm-1.0.0.zip`](https://github.com/Game-5040/acp6x-pdm-macos/releases/download/v1.0.0/acp6x-pdm-1.0.0.zip) — `ACPCapture.kext` + `ACPMicPlugin.driver` + `INSTALL.md`.
+
 **English** | [简体中文](README.zh-CN.md)
 
 A microphone driver for the **AMD ACP6x / ACP6.3 PDM (digital MEMS) microphone array** found in
