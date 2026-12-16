@@ -188,52 +188,95 @@ int main(int argc, char **argv)
         return 0;
     }
 
+    /* 7 Init 必须在 MapMemory 之前调用，否则冷启动后 fCapBuf 尚未分配会映射失败 */
+    kr = IOConnectCallScalarMethod(conn, kMethodInit, NULL, 0, NULL, NULL);
+    if (kr) { fprintf(stderr, "init 失败: 0x%x\n", kr); return 5; }
+
     mach_vm_address_t addr = 0; mach_vm_size_t size = 0;
     kr = IOConnectMapMemory64(conn, 0, mach_task_self(), &addr, &size, kIOMapAnywhere);
     if (kr) { fprintf(stderr, "映射缓冲失败: 0x%x\n", kr); return 2; }
     printf("已映射 %llu B @ %p\n", (unsigned long long)size, (void *)addr);
 
-    kr = IOConnectCallScalarMethod(conn, kMethodInit, NULL, 0, NULL, NULL);
-    if (kr) { fprintf(stderr, "init 失败: 0x%x\n", kr); return 5; }
+    if (st[3] & 0x02) {
+        fprintf(stderr, "提示：DMA 当前正在运行（可能有其他应用正在录音），本次采集结束后将停止 DMA。\n");
+    }
+
     kr = IOConnectCallScalarMethod(conn, kMethodArm, NULL, 0, NULL, NULL);
     if (kr) { fprintf(stderr, "arm 失败: 0x%x\n", kr); return 5; }
     kr = IOConnectCallScalarMethod(conn, kMethodRing, NULL, 0, NULL, NULL);
     if (kr) { fprintf(stderr, "ring 失败: 0x%x\n", kr); return 5; }
     kr = IOConnectCallScalarMethod(conn, kMethodStart, NULL, 0, NULL, NULL);
     if (kr) { fprintf(stderr, "startCapture 失败: 0x%x（DMA 没起来）\n", kr); return 5; }
-    usleep(200000);   /* 等 200 ms，让时钟与 FIFO 稳定 */
+    usleep(250000);   /* 等 250 ms，越过 kext 前 200 ms 丢弃期让数据稳定 */
 
     uint64_t want = (uint64_t)(secs * kRate * kCh * 4);
-    if (want > capBytes) want = capBytes;
-    if (want > size) want = size;
+    want -= want % (kCh * 4);
+    if (!want) want = kRate * kCh * 4;
+    if (want > 256ULL * 1024 * 1024) want = 256ULL * 1024 * 1024;
+    uint32_t ringCap = (size < capBytes) ? (uint32_t)size : capBytes;
 
+    const uint8_t *base = (const uint8_t *)(uintptr_t)addr;
+    uint8_t *buf = malloc((size_t)want);
+    if (!buf) { fprintf(stderr, "内存不足（需要 %llu B）\n", (unsigned long long)want); return 5; }
+
+    /* 流式增量拷贝：不再受 4 MB 软件环（~10.9 s）上限限制，任意时长均可稳定录制 */
     outCnt = 4;
     IOConnectCallScalarMethod(conn, kMethodGetStatus, NULL, 0, st, &outCnt);
-    wb = (st[1] << 32) | st[0];
-    uint64_t start = wb;
-    for (int i = 0; i < 600; i++) {
+    uint64_t readPos = (st[1] << 32) | st[0];
+    uint64_t copied = 0;
+    int stallTicks = 0;
+    int maxIters = (int)(secs * 60.0) + 150;  /* 每次 20 ms，留足余量 */
+
+    for (int i = 0; i < maxIters && copied < want; i++) {
         outCnt = 4;
         if (IOConnectCallScalarMethod(conn, kMethodGetStatus, NULL, 0, st, &outCnt)) break;
         wb = (st[1] << 32) | st[0];
-        if (wb - start >= want) break;
-        usleep(20000);
+        if (wb < readPos) {
+            /* 被重新 Start 过 */
+            readPos = wb;
+        }
+        uint64_t avail = wb - readPos;
+        if (avail > ringCap) {
+            /* 掉队保护：跳过已被覆盖的旧数据，按 8 B 帧对齐 */
+            uint64_t skip = avail - ringCap;
+            skip = (skip + 7) & ~7ULL;
+            readPos += skip;
+            avail = wb - readPos;
+        }
+        avail -= avail % (kCh * 4);
+        if (avail > 0) {
+            stallTicks = 0;
+            uint64_t take = avail;
+            if (take > want - copied) take = want - copied;
+            uint64_t off = readPos % ringCap;
+            uint64_t rem = take;
+            while (rem > 0) {
+                uint32_t n = (rem > ringCap - off) ? (uint32_t)(ringCap - off) : (uint32_t)rem;
+                memcpy(buf + copied, base + off, n);
+                off = (off + n) % ringCap;
+                copied += n;
+                readPos += n;
+                rem -= n;
+            }
+        } else {
+            stallTicks++;
+            if (stallTicks > 100) break;  /* 连续 2 秒无新数据则超时退出 */
+        }
+        if (copied < want) usleep(20000);
     }
-    if (wb - start < want) {
-        fprintf(stderr, "警告：只收到 %llu / %llu 字节\n",
-                (unsigned long long)(wb - start), (unsigned long long)want);
-        want = wb - start;
-    }
-    if (!want) { fprintf(stderr, "没有采到数据。dmaEnable=0x%llx\n", (unsigned long long)st[3]); return 3; }
 
-    const uint8_t *base = (const uint8_t *)(uintptr_t)addr;
-    uint8_t *buf = malloc(want);
-    uint64_t off = start % capBytes, copied = 0;
-    while (copied < want) {
-        uint32_t n = (uint32_t)(want - copied);
-        if (n > capBytes - off) n = (uint32_t)(capBytes - off);
-        memcpy(buf + copied, base + off, n);
-        off = (off + n) % capBytes;
-        copied += n;
+    if (copied < want) {
+        fprintf(stderr, "警告：只收到 %llu / %llu 字节\n",
+                (unsigned long long)copied, (unsigned long long)want);
+        want = copied;
+    }
+    if (!want) {
+        fprintf(stderr, "没有采到数据。dmaEnable=0x%llx\n", (unsigned long long)st[3]);
+        free(buf);
+        IOConnectCallScalarMethod(conn, kMethodStop, NULL, 0, NULL, NULL);
+        IOConnectUnmapMemory64(conn, 0, mach_task_self(), addr);
+        IOServiceClose(conn);
+        return 3;
     }
 
     /* 可选：一阶 DC 阻断 + 归一化。硬件给出的样本带很大直流偏置

@@ -18,7 +18,8 @@ Tested on an **HP OMEN 16-ap1xxx** (board `8F06`, Ryzen 9 9955HX, RTX 5070 Lapto
 | System input device (Voice Memos, QuickTime, Zoom, browser…) | ✅ works |
 | Built-in microphone in Siri | ✅ works (needs the `'imic'` data source control, see below) |
 | macOS Dictation | ✅ works |
-| Hardware AEC / beamforming | ❌ not implemented |
+| Dual-mic beamforming & noise suppression | ✅ works (GSC + coherence post-filter + MCRA-2 noise floor, ~15 µs/block) |
+| Hardware AEC | ❌ not implemented (use `VoiceProcessingIO` in apps) |
 | Sleep/wake re-arm | ⚠️ re-open the device after wake (`StopIO`/`StartIO` re-arms it) |
 
 No Apple developer account, no Xcode and no DriverKit entitlement are needed: everything builds with
@@ -58,13 +59,23 @@ cd capture && ./build.sh
 cd .. && sudo ./tools/install-capture.sh install
 # reboot
 
-# 3. HAL plugin → the device appears in Sound settings
+# 3. HAL plugin → the device appears in Sound settings (supports status / rollback)
 cd plugin && ./build.sh && sudo ./install.sh
 ```
 
+`plugin/install.sh` backs up any existing `.driver` to `plugin/backup/`, verifies `Info.plist` and
+code signature after copying, and auto-rolls back on failure (`sudo ./install.sh rollback` restores
+the previous version in one second without rebooting).
+
 Under OpenCore, `tools/install-capture.sh` adds `Kexts/ACPCapture.kext` plus the matching
-`Kernel → Add` entry in `config.plist` (with a backup and an `ocvalidate` run). If you use a different
-bootloader, inject `ACPCapture.kext` yourself.
+`Kernel → Add` entry in `config.plist` (backing up both `config.plist` and any previous kext,
+validating with `ocvalidate`, and supporting `sudo ./tools/install-capture.sh rollback`). If you
+use a different bootloader, inject `ACPCapture.kext` yourself.
+
+`ACPCapture.kext` v0.2.0 keeps `start()` strictly lazy (zero hardware register access at boot),
+serializes control/timer paths with `IOCommandGate`, uses tear-free 64-bit `LINEARPOSITIONCNTR`
+reads with 8-byte stereo frame alignment, always re-arms the 10 ms timer on stalled ticks, and
+throttles IORegistry status publishing on the hot `GetStatus` path.
 
 Quick check without booting anything special:
 
@@ -131,14 +142,45 @@ The plugin therefore exposes object 6:
 
 After that, `AudioObjectGetPropertyData('ssrc')` returns `'imic'` and Siri starts listening.
 
+## DSP pipeline (beamforming & noise floor)
+
+The userspace DSP lives in a standalone, RT-safe C module (`plugin/dsp/acp_dsp.{h,c}`, zero heap
+allocation in the IO thread, accelerated with macOS `Accelerate/vDSP`, ~15 µs per 512-frame block):
+
+1. **Front-end & calibration**: `double`-precision first-order DC blocker (primed on frame 0 to
+   remove the −0.145 / −0.430 FS DC offset without startup pops) + 170 Hz second-order Butterworth
+   HPF + hardware L/R orientation fix (`swap_lr`, verified by off-axis TDOA on HP OMEN 8F06) +
+   slow adaptive channel gain matching (`g_R ≈ 0.954`).
+2. **Fixed-frame STFT (512-pt / 256-hop = 5.33 ms, `sqrt(Hann)` OLA)**: decouples all DSP time
+   constants from CoreAudio's `BufferFrameSize` and reports the real input latency (`1280` frames).
+3. **Dual-mic broadside GSC + spatial coherence post-filter**: frequency-domain Generalized
+   Sidelobe Canceller (`Y0 = (L+R)/2`, `U = (L-R)/2`, scale-invariant Leaky-NLMS frozen during
+   active speech to avoid target cancellation) plus mid/high-frequency complex coherence gating
+   calibrated to the measured `2.6–3.0 cm` capsule spacing.
+4. **Dual-window MCRA-2 noise floor + asymmetric DD sqrt-Wiener**: tracks sudden fan-speed steps
+   (measured `12.4 dB` jump) within ~1.5 s with `0 %` false VAD triggers (`-69.5 dBFS` quiet floor),
+   while freezing noise updates during strong speech and sustained tonal vowels (harmonic crest +
+   broadside coherence guard) so long steady notes never fade out. Asymmetric Decision-Directed
+   SNR (~9 ms fast attack / 50 ms release) + square-root Wiener + speech-only `+7 dB @ 3.6 kHz`
+   presence preserve crisp consonants.
+5. **Speech-gated AGC & soft limiter**: AGC and speech envelope freeze during silence (no idle
+   hiss creep), paired with a `-26 dB` idle expander, per-sample gain ramping, and `tanh` soft clip.
+
+You can calibrate another laptop's capsule spacing / gain mismatch and run offline A/B benchmarks
+against raw hardware WAVs with `tools/calib/record-calib.sh` and `tools/dsp-bench/dsp_bench.c`.
+Live mode switching (`beam` / `ns` / `raw`) is optionally supported via `/Users/Shared/acpmic-mode.txt`
+(read once on `StartIO`).
+
 ## Known limitations
 
-- **No AEC, no beamforming, no noise suppression.** The array is two capsules roughly 2–3 cm apart;
-  the plugin treats it as a stereo input. Use `VoiceProcessingIO` in your app if you need AEC.
-- **DC offset is huge** (L ≈ −0.14 FS, R ≈ −0.42 FS on this unit). It is removed by a DC blocker plus
-  a 90 Hz second-order high-pass; without that the real signal is barely 1 % of full scale.
-- **Gain staging is empirical.** The plugin uses a speech-envelope AGC plus a hysteresis gate
-  (`2.5×` open / `1.4×` close, 320 ms hangover); tune `kAGC_TargetRMS` if your capsule differs.
+- **No hardware AEC.** Dual-mic broadside beamforming and spectral noise suppression are implemented
+  in userspace (outputting 2ch Dual-Mono for full app/Siri compatibility); use `VoiceProcessingIO`
+  in your app if you need acoustic echo cancellation.
+- **DC offset is huge** (L ≈ −0.145 FS, R ≈ −0.430 FS on this unit). It is removed in `acp_dsp.c`
+  before STFT; without it the real AC signal is barely 1 % of full scale.
+- **Tuning defaults are calibrated to HP OMEN 16 (`8F06`).** All DSP knobs live in
+  `acp_dsp_default_config()` inside `plugin/dsp/acp_dsp.c`; run `tools/calib/record-calib.sh record`
+  if you port to another chassis.
 - **Only one PDM instance** is handled, and only at 48 kHz (the hardware decimation factor is fixed).
 - `start()` must stay lazy: writing the page table from `start()` resets the machine on some units.
 

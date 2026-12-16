@@ -8,3 +8,9 @@ tools/acpcap/acpcap
 tools/mic-level/mic-hal
 tools/mic-level/mic-level
 tools/who-mic
+tools/calib/calib_analyze
+tools/calib/samples/
+tools/calib/samples.bak-*/
+tools/dsp-bench/dsp_bench
+plugin/backup/
+tools/backup/

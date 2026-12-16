@@ -20,7 +20,8 @@
 | 作为系统输入设备（语音备忘录、QuickTime、Zoom、浏览器…） | ✅ 可用 |
 | Siri 使用内置麦克风 | ✅ 可用（需要 `'imic'` 数据源控件，见下文） |
 | macOS 听写 / 输入法语音 | ✅ 可用 |
-| 硬件 AEC / 波束成形 | ❌ 未实现 |
+| 双麦波束成形 / 稳健底噪估计与降噪 | ✅ 可用（频域 GSC + 复相干后置滤波 + 双窗 MCRA-2，每块 ~15 µs） |
+| 硬件 AEC（回声消除） | ❌ 未实现（通话软件开启 `VoiceProcessingIO` 即可） |
 | 睡眠唤醒后自动重连 | ⚠️ 唤醒后需要重新打开设备（`StopIO` / `StartIO` 会重新上膛） |
 
 不需要苹果开发者账号，不需要 Xcode，也不需要 DriverKit 授权：全部用 Command Line Tools + `clang` 就能编。
@@ -65,11 +66,15 @@ cd capture && ./build.sh
 cd .. && sudo ./tools/install-capture.sh install
 # 重启
 
-# 3. HAL 插件（马上生效，不用重启）
+# 3. HAL 插件（马上生效，不用重启；支持 status / rollback）
 cd plugin && ./build.sh && sudo ./install.sh
 ```
 
-两个 `install-*.sh` 会做这些事：备份 `config.plist` → 拷贝 kext 到 `EFI/OC/Kexts/` 并**逐文件校验大小**（FAT 上丢文件是常见事故）→ 在 `Kernel → Add` 里加/删条目 → `plutil -lint` + `ocvalidate` 校验，失败自动回滚。
+`plugin/install.sh` 会在覆盖前自动备份旧版到 `plugin/backup/`，装完校验 `Info.plist` 与签名，失败自动回滚；异常时 `sudo ./install.sh rollback` 1 秒恢复旧版。
+
+两个 `install-*.sh` 会做这些事：备份 `config.plist` 与旧版 kext → 拷贝 kext 到 `EFI/OC/Kexts/` 并**逐文件校验大小**（FAT 上丢文件是常见事故）→ 在 `Kernel → Add` 里加/删条目 → `plutil -lint` + `ocvalidate` 校验，失败自动回滚（`install-capture.sh` 同时支持 `rollback` 一键回退）。
+
+`ACPCapture.kext` v0.2.0 保持 `start()` 绝对惰性（开机不碰硬件），新增 `IOCommandGate` 串行化控制与定时器回调、64 位 `LINEARPOSITIONCNTR` 防撕裂读、8 字节立体声帧对齐、定时器空拍必续期（防偶发停摆），以及 `GetStatus` 热路径 2 秒节流发布 IORegistry 属性。
 
 如果你不用 OpenCore，就自己把 `ACPCapture.kext` 注入内核（需要 `_kmod_info`，见下文）。
 
@@ -195,27 +200,39 @@ KmodInfo kmod_info = { /* … */ };
 
 改完之后 `AudioObjectGetPropertyData('ssrc')` 返回 `'imic'`，Siri 立刻能用。
 
+## 双麦波束成形与底噪估计（`plugin/dsp/`）
+
+全部 DSP 已拆成独立的纯 C 模块 [`plugin/dsp/acp_dsp.c`](plugin/dsp/acp_dsp.c)（零 CoreAudio 依赖、RT 线程零堆分配、零文件 I/O，基于系统 `Accelerate/vDSP` 512 点 STFT / 256 帧移 = 5.33 ms，每 512 帧仅耗时 ~15 µs）：
+
+1. **前端校准**：`double` 精度一阶 DC 阻断（首帧精确预热，零爆音消除 L ≈ −0.145 / R ≈ −0.430 FS 偏置）+ 170 Hz 二阶 Butterworth 高通 + 硬件 L/R 方位校正（本机实测 Ch0=右麦、Ch1=左麦）+ 慢速通道增益均衡（`g_R ≈ 0.954`）。
+2. **频域宽边 GSC 波束成形 + 复相干后置滤波**：针对本机实测 `2.6–3.0 cm` 麦距与带方向性的机身风扇（`TDOA ≈ -2.46 smp`），在非语音期用尺度无关 Leaky-NLMS 对消离轴/风扇噪声（说话期冻结防自消），并在 2–8 kHz 结合复相干 $\text{Re}\{\Gamma_{LR}\}$ 压制低 SNR 干扰频点。
+3. **双窗 MCRA-2 底噪估计 + 非对称 DD 平方根 Wiener**：双交替子窗在 ~1.5 s 内追上风扇变档（实测 12.4 dB 风扇阶跃下误触发 VAD **0%**，输出 `-69.5 dBFS`），强语音期及持续长音期（谐波峰度 + 宽边相干保护）精确冻结，避免连续说话漂移或发长音被压没；非对称先验 SNR（~9 ms 快攻 / 50 ms 回落）+ 平方根 Wiener + 仅语音段 `+7.0 dB @ 3.6 kHz` 清晰度补偿，兼顾干净背景与清晰字头。
+4. **静音冻结 AGC + 逐样本斜坡平滑**：静音期冻结语音包络与 AGC 增益（彻底消除静音底噪爬升），配合 `-26 dB` 扩展器与 `tanh` 软限幅，输出 2ch Dual-Mono（完整兼容所有应用与 Siri）。
+
+更换机型时可用 `tools/calib/record-calib.sh record` 直采 4 段原始双麦 WAV 自动标定麦距/增益差/方位，并用 `tools/dsp-bench/dsp_bench` 做离线 A/B 对比；实机也可通过 `/Users/Shared/acpmic-mode.txt`（写 `beam` / `ns` / `raw`，在 `StartIO` 时读取一次）切换模式对比。
+
 ## 已知限制
 
-- **没有 AEC、没有波束成形、没有降噪。** 硬件是两只间距约 2–3 cm 的麦克风（实测互相关 0.96、高频去相关），插件把 L/R 直接当立体声交出去。需要 AEC 的话在应用里用 `VoiceProcessingIO`。
-- **直流偏置非常大**（本机 L ≈ −0.14 FS、R ≈ −0.42 FS）。必须靠 DC 阻断 + 二阶高通（默认 180 Hz）拉平，否则真实交流只有满量程的 1 % 左右。
-- **增益是按经验调的。** 插件用"语音包络 AGC + 迟滞门限"（开门 2.5×、关门 1.4×、hangover 320 ms）。换了麦克风型号就改 `kAGC_TargetRMS`。
+- **没有硬件 AEC（回声消除）。** 双麦宽边波束成形与频域降噪已在用户态实现（输出 2ch Dual-Mono 兼容 Siri 与所有录音软件）；需要回声消除时在应用里使用 `VoiceProcessingIO`。
+- **直流偏置非常大**（本机 L ≈ −0.145 FS、R ≈ −0.430 FS），由 `acp_dsp.c` 在 STFT 前消除，否则真实交流只有满量程的 1 % 左右。
+- **默认声学参数基于 HP OMEN 16（`8F06`）标定。** 换其他机型建议先跑 `tools/calib/record-calib.sh record` 再按需调整 `acp_dsp_default_config()`。
 - **只处理一路 PDM**，只支持 48 kHz（硬件抽取因子是固定的）。
 - **`start()` 必须保持惰性**：在某些机器上从 `start()` 写页表会直接把机器复位。
 
 ## 调参
 
-所有 DSP 参数集中在 `plugin/ACPMicPlugin.c` 顶部：
+所有 DSP 默认参数集中在 [`plugin/dsp/acp_dsp.c`](plugin/dsp/acp_dsp.c) 的 `acp_dsp_default_config()`：
 
 | 参数 | 默认 | 作用 |
 |---|---|---|
-| `kHighPassHz` | `180` | 二阶高通截止频率；低频轰鸣重就提高 |
-| `kPresenceHz` / `kPresenceDb` | `3500` / `7.0` | 齿音与清晰度的 peaking |
-| `kAGC_TargetRMS` | `0.10` | 说话段目标电平；嫌小声就调大 |
-| `kAGC_MinGain` / `kAGC_MaxGain` | `2.0` / `24.0` | 增益上下限 |
-| `kGateSpeechRatio` / `kGateCloseRatio` | `2.5` / `1.4` | 门限的开门/关门倍数 |
-| `kGateHoldBlocks` | `30` | 关门 hangover（约 320 ms），治句尾被切 |
-| `kSoftKnee` | `0.75` | 软限幅拐点 |
+| `swap_lr` / `init_gain_r` | `true` / `0.954` | L/R 方位校正与初始通道增益比 |
+| `hpf_hz` | `170.0` | 二阶高通截止频率，去掉 100–250 Hz 腔体闷声 |
+| `presence_db` | `7.0` | 仅在语音段生效的 2.2–6.5 kHz 清晰度提升 |
+| `gsc_mu` / `gsc_wmax` | `0.16` / `4.0` | 频域 GSC 步长与权重上限 |
+| `spatial_floor` / `spectral_floor` | `0.55` / `0.12` | 空间与频域降噪地板（防过压发糊/音乐噪声） |
+| `agc_target_rms` | `0.140` | 说话段目标包络电平；嫌轻就调大 |
+| `expander_floor` | `0.05` | 纯静音期额外衰减（-26 dB） |
+| `soft_knee` | `0.78` | `tanh` 软限幅拐点 |
 
 改完 `./build.sh && sudo ./install.sh`，插件会重新加载，不用重启。
 

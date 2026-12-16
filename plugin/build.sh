@@ -11,6 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
 SRC="ACPMicPlugin.c"
+DSP_SRC="dsp/acp_dsp.c"
 BUILD_DIR="build"
 DRIVER="${BUILD_DIR}/ACPMicPlugin.driver"
 EXECUTABLE="${DRIVER}/Contents/MacOS/ACPMicPlugin"
@@ -30,7 +31,7 @@ fi
 echo "==> clang  : $(/usr/bin/clang --version | head -1)"
 echo "==> SDK    : $SDK"
 echo "==> 架构   : $ARCH (最低 macOS $MIN_MACOS)"
-echo "==> 源码   : $SRC"
+echo "==> 源码   : $SRC + $DSP_SRC"
 echo "==> 输出   : $DRIVER"
 echo
 
@@ -44,15 +45,16 @@ echo "==> 编译"
     -arch "$ARCH" \
     -mmacosx-version-min="$MIN_MACOS" \
     -isysroot "$SDK" \
-    -std=c99 \
+    -std=c11 \
     -O2 \
     -Wall -Wextra -Wno-unused-parameter \
     -fno-common \
     -bundle \
     -framework CoreFoundation \
     -framework IOKit \
+    -framework Accelerate \
     -o "$EXECUTABLE" \
-    "$SRC"
+    "$SRC" "$DSP_SRC"
 
 # coreaudiod 的 AMCP 会以非特权用户读取 Info.plist 做哈希，
 # 文件权限过严会导致 errSecCSInfoPlistFailed (-67030)

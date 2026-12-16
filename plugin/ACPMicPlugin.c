@@ -36,6 +36,7 @@
  */
 
 #include <math.h>
+#include <stdatomic.h>
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreAudio/AudioHardware.h>      /* 只取常量（kAudioDevicePropertyStreamConfiguration 等） */
 #include <CoreFoundation/CoreFoundation.h>
@@ -44,13 +45,14 @@
 #include <mach/mach_time.h>
 #include <os/log.h>
 #include <pthread.h>
-#include <math.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+
+#include "dsp/acp_dsp.h"
 
 #pragma mark - 对象 ID / 常量
 
@@ -94,71 +96,20 @@ static const UInt32  kDevice_ZeroTimeStampPeriod = 16384;
 static const Float32 kVolume_MinDB = -96.0f;
 static const Float32 kVolume_MaxDB = 0.0f;
 
-/* 高通拐点。一阶 3.8 Hz 只能挡住直流，挡不住风扇/空调在 50–300 Hz 的轰鸣，
- * 实测安静时能量几乎全在 0–500 Hz（-57 dB 左右），而 2–8 kHz 只有 -78 dB，
- * 说明"吵"的是低频隆隆声而不是电噪。所以换成 90 Hz 的二阶巴特沃斯：
- * 男声基频最低约 85 Hz，90 Hz 拐点对语音影响很小，对风扇声是 -12 dB/oct 的压制。 */
-static const Float32 kHighPassHz   = 180.0f;  /* 笔记本麦克风在 100–300 Hz 能量过强，是"闷"的主要来源 */
-static const Float32 kPresenceHz   = 3500.0f; /* 辅音清晰度所在频段 */
-static const Float32 kPresenceQ    = 1.0f;
-static const Float32 kPresenceDb   = 7.0f;    /* +7 dB presence，提升字头可辨度 */
-static const Float32 kHighPassQ    = 0.7071f;
-
-/* DC 阻断器极点。0.9995 对应约 3.8 Hz 拐点，远低于人声基频，
- * 又能把缓慢漂移的直流偏置滤干净。任务里已验证该系数听感正常。 */
-static const Float32 kDCBlockPole = 0.9995f;
-
-/* 注意：不再用固定增益，改由下面的 AGC 动态决定（见 kAGC_*）。 */
-
 /* 预缓冲 / 积压上限（单位：帧）。
- * 内核定时器每 10 ms 才把 DMA 环拷进软件环，一次约 480 帧；而 HAL 通常每 10.67 ms
- * 来取 512 帧，两者节奏不一致。若"有多少给多少"，每个周期都会短暂断粮而插入静音。
- * 因此先攒 2048 帧（约 43 ms）再开始出数据，此后读指针始终留一截余额，避免爆音；
- * 积压超过 8192 帧（约 170 ms）说明我们落后了，直接丢掉旧数据追回来。 */
-static const UInt64  kPrebufferFrames  = 2048;
+ * 内核定时器每 10 ms 把 DMA 环拷进软件环（约 480 帧），HAL 通常每 10.67 ms 取 512 帧。
+ * 预缓冲 1024 帧（21.3 ms ≈ 2.1× 定时器周期）即可稳定防欠载，同时把总延迟减半；
+ * 积压超过 8192 帧（170 ms）则按整帧丢弃旧数据追上实时。 */
+static const UInt64  kPrebufferFrames  = 1024;
 static const UInt64  kMaxBacklogFrames = 8192;
 
-/* 每次开始采集后先丢 100 ms、再花 20 ms 淡入。
- * 实测这一步能把启动瞬间那一两帧的瞬态（峰值冲到 0.98 那种）压掉。 */
-static const UInt32  kStartupSkipFrames = 4800;   /* 100 ms @ 48 kHz */
-static const UInt32  kStartupFadeFrames = 960;    /*  20 ms @ 48 kHz */
+/* 总输入延迟（预缓冲 + STFT 算法固有延迟），上报给 CoreAudio 辅助唇音同步与软件 AEC。 */
+static const UInt32  kDevice_ReportedLatencyFrames = (UInt32)(kPrebufferFrames + ACP_DSP_LATENCY_FRAMES);
 
-/* 软限幅的拐点：低于它原样通过，高于它平滑压到 1.0，而不是硬切出方波。 */
-static const Float32 kSoftKnee = 0.75f;
-
-/* 自动增益（AGC）。
- * 固定增益的问题：安静的人声只有 0.02 RMS，大声说话又顶到满量程。
- * 这里按块（约 10 ms）估一次 RMS，把增益缓慢拉到"输出 RMS ≈ 0.12"：
- *   - 信号变大时快速压低（attack），避免削波；
- *   - 信号变小时慢慢抬起（release），避免把底噪一起放大、也避免"呼吸感"。
- * 增益本身还夹在 [2, 12] 之间，防止静音时无限抬高。 */
-static const Float32 kAGC_TargetRMS  = 0.10f;   /* 留 ~2 dB 峰值余量，避免长期蹭软限幅 */
-static const Float32 kAGC_MinGain    = 2.0f;
-static const Float32 kAGC_MaxGain    = 24.0f;
-static const Float32 kAGC_AttackCoef = 0.35f;   /* 每 10 ms 向目标靠 35% */
-static const Float32 kAGC_ReleaseCoef = 0.010f; /* 抬起更慢，避免句尾被"抽"下去 */
-
-static Float32 gAGC_Gain = 6.0f;
-
-/* 噪声底估计与门限。
- * 只做 AGC 会有个要命的副作用：没人说话时它照样把增益往上拱，
- * 把风扇声、底噪一起放大到"目标 RMS"，听起来就是持续的沙沙声。
- * 所以这里再补三件事：
- *   1) 缓慢跟踪噪声底（下降快、上升极慢），
- *   2) 语音判定：明显高于噪声底才算说话，只有说话时才更新 AGC，
- *   3) 非语音时把输出衰减到一个很低但非零的电平（expander），避免完全切断的突兀感。 */
-static const Float32 kGateSpeechRatio   = 2.5f;    /* 开口阈值：高于噪声底 2.5 倍 */
-static const Float32 kGateCloseRatio    = 1.4f;    /* 关闭阈值：低于噪声底 1.4 倍才关（迟滞，防止尾音被切） */
-static const UInt32  kGateHoldBlocks    = 30;      /* 语音结束后再保持 30 块（约 320 ms）才开始关 */
-static const Float32 kGateMinRMS        = 0.004f;  /* 绝对下限，防极安静环境误开 */
-static const Float32 kGateIdleGain      = 0.03f;   /* 静音时保留 -30 dB */
-static const Float32 kGateNoiseCeiling  = 0.050f;  /* 噪声被放大后的上限（-26 dBFS） */
-
-static Float32 gNoiseFloor = 0.004f;
-static Float32 gGateGain   = 1.0f;
-static Boolean gGateOpen   = false;
-static UInt32  gGateHold   = 0;
-static Float32 gSpeechEnv  = 0.02f;   /* 慢速跟踪的"说话电平"，AGC 基于它而不是逐块 RMS */
+/* 每次开始采集后先丢 30 ms、再花 20 ms 淡入（kext 本身已丢前 200 ms，且新 DSP 首帧精确预热 DC，
+ * 缩短插件侧丢弃期可避免按 Siri 快捷键立刻开口时吞掉第一个字）。 */
+static const UInt32  kStartupSkipFrames = 1440;   /* 30 ms @ 48 kHz */
+static const UInt32  kStartupFadeFrames = 960;    /* 20 ms @ 48 kHz */
 
 /* 设备/插件元数据 */
 #define kDevice_UID_String           "com.shang.driver.ACPMicPlugin:ACPMic"
@@ -282,25 +233,25 @@ static pthread_mutex_t gDevice_IOMutex   = PTHREAD_MUTEX_INITIALIZER;
 static UInt32                       gPlugIn_RefCount = 1;
 static AudioServerPlugInHostRef     gPlugIn_Host = NULL;
 
-static UInt64   gDevice_IOIsRunning          = 0;          /* 有多少个 client 正在跑 IO */
-static UInt32   gDevice_BufferFrameSize      = kDevice_DefaultBufferFrames;
-static Float64  gDevice_HostTicksPerFrame    = 0.0;
-static Float64  gDevice_AnchorSampleTime     = 0.0;
-static UInt64   gDevice_AnchorHostTime       = 0;
-static UInt64   gDevice_ZeroSeed             = 1;
+static UInt64           gDevice_IOIsRunning          = 0;          /* 有多少个 client 正在跑 IO */
+static _Atomic UInt32   gDevice_BufferFrameSize      = kDevice_DefaultBufferFrames;
+static Float64          gDevice_HostTicksPerFrame    = 0.0;
+static Float64          gDevice_AnchorSampleTime     = 0.0;
+static UInt64           gDevice_AnchorHostTime       = 0;
+static UInt64           gDevice_ZeroSeed             = 1;
 
-/* 硬件校准时钟（思路来自 LatSOFAudioPlugin.c 的 hardware-disciplined clock）。
- * 纯主机时钟的问题：PDM 的 48 kHz 来自板载时钟，和 host 时钟不是同一个源，
- * 跑久了会累积出几百个样本的偏差，HAL 就认为每个 IO 周期都"迟到"
- * （kIOReturnIsoTooOld），表现为爆音/卡顿，最后 coreaudiod 过载。
- * 这里改成读 kext 的累计写入位置当"真实时间"，主机时钟只用于插值。 */
+/* 硬件校准时钟（全部由 gDevice_TimeMutex 统一保护；
+ * 由 DoIOOperation 在取数后顺手刷新缓存快照，GetZeroTimeStamp 不再跨锁调用 IOKit IPC）。 */
 static Boolean  gHWClk_Primed                 = false;
 static UInt64   gHWClk_Wraps                  = 0;   /* 已过去的零时间戳周期数 */
 static UInt64   gHWClk_WrapHostTime           = 0;   /* 上次周期边界对应的主机时间 */
 static UInt64   gHWClk_LastPos                = 0;   /* 上次读到的周期内相位（帧） */
+static Boolean  gHWClk_HasSample              = false;
+static UInt64   gHWClk_CachedWriteBytes       = 0;
+static UInt64   gHWClk_CachedHostTime         = 0;
 
-static Float32  gVolume_Input_Master_Value   = 1.0f;       /* 线性幅度，1.0 = 0 dB */
-static Boolean  gMute_Input_Master_Value     = false;
+static _Atomic Float32  gVolume_Input_Master_Value   = 1.0f;       /* 线性幅度，1.0 = 0 dB */
+static _Atomic Boolean  gMute_Input_Master_Value     = false;
 
 /* IOKit 采集状态（gDevice_IOMutex 保护） */
 static io_connect_t      gCapture_Connect           = 0;
@@ -325,46 +276,37 @@ static UInt64            gProbe_Frames              = 0;
 static UInt64            gProbe_SilentNotReady      = 0;
 static UInt64            gProbe_SilentStarved       = 0;
 static Float32           gProbe_Peak                = 0.0f;
-static UInt64            gProbe_Dumped              = 0;
 
-/* 二阶高通（biquad）系数，采样率固定 48 kHz，直接算一次 */
-static Float32 gHP_B0 = 1.0f, gHP_B1 = 0.0f, gHP_B2 = 0.0f, gHP_A1 = 0.0f, gHP_A2 = 0.0f;
-static Boolean gHP_Ready = false;
+/* 双麦波束成形 + MCRA-2 底噪估计 DSP 实例（在 Initialize 预分配，RT 线程零 malloc） */
+static AcpDspState      *gDSP                       = NULL;
 
-/* 二阶高通的历史状态（每声道各一组），跨 IO 周期必须连续 */
-static Float32 gPK_B0 = 1.0f, gPK_B1 = 0.0f, gPK_B2 = 0.0f, gPK_A1 = 0.0f, gPK_A2 = 0.0f;
-static bool    gPK_Ready = false;
-static Float32 gPK_X1[2] = { 0.0f, 0.0f };
-static Float32 gPK_X2[2] = { 0.0f, 0.0f };
-static Float32 gPK_Y1[2] = { 0.0f, 0.0f };
-static Float32 gPK_Y2[2] = { 0.0f, 0.0f };
-
-static Float32 gHP_X1[2] = { 0.0f, 0.0f };
-static Float32 gHP_X2[2] = { 0.0f, 0.0f };
-static Float32 gHP_Y1[2] = { 0.0f, 0.0f };
-static Float32 gHP_Y2[2] = { 0.0f, 0.0f };
-
-/* DC 阻断器状态（每声道一组），跨 IO 周期必须连续 */
-static Float32 gDC_X1[2] = { 0.0f, 0.0f };
-static Float32 gDC_Y1[2] = { 0.0f, 0.0f };
-/* 是否已经用第一帧做过"预热"：直接把 x1 设成第一帧、输出 0，
- * 否则 x1 初值为 0 而信号带着巨大直流偏置，第一帧就会被算成满量程的阶跃，
- * 听起来是"砰"的一声爆音。 */
-static Boolean gDC_Primed[2] = { false, false };
-
-static void ACPMic_ResetDCBlocker(void)
+static void ACPMic_ResetDSPState(void)
 {
-    for (UInt32 ch = 0; ch < 2; ch++)
+    if (gDSP != NULL)
     {
-        gDC_X1[ch] = 0.0f;
-        gDC_Y1[ch] = 0.0f;
-        gDC_Primed[ch] = false;
-        gHP_X1[ch] = 0.0f;
-        gPK_X1[ch] = 0.0f;
-        gHP_X2[ch] = 0.0f;
-        gHP_Y1[ch] = 0.0f;
-        gHP_Y2[ch] = 0.0f;
+        acp_dsp_reset(gDSP);
     }
+}
+
+/* 非 RT 路径（仅 StartIO 调用）：允许通过 /Users/Shared/acpmic-mode.txt 切换测试模式
+ *（beam / ns / raw），文件不存在或沙盒不可读时默认 ACP_DSP_MODE_BEAM_NS。 */
+static void ACPMic_LoadOptionalModeNonRT(void)
+{
+    if (gDSP == NULL) return;
+    AcpDspMode mode = ACP_DSP_MODE_BEAM_NS;
+    FILE *f = fopen("/Users/Shared/acpmic-mode.txt", "r");
+    if (f != NULL)
+    {
+        char buf[32] = { 0 };
+        if (fgets(buf, sizeof(buf), f) != NULL)
+        {
+            if (strncmp(buf, "raw", 3) == 0)      mode = ACP_DSP_MODE_RAW;
+            else if (strncmp(buf, "ns", 2) == 0)  mode = ACP_DSP_MODE_NS_ONLY;
+            else                                  mode = ACP_DSP_MODE_BEAM_NS;
+        }
+        fclose(f);
+    }
+    acp_dsp_set_mode(gDSP, mode);
 }
 
 #pragma mark - 日志
@@ -385,48 +327,36 @@ static void ACPMic_Log(const char *inFormat, ...)
 #pragma mark - 时间换算
 
 
-/* 诊断用：把插件内部状态写进 /Users/Shared/acpmic-hal-status.txt，
- * 便于在没有 log 权限时判断"谁在用我们的设备、有没有数据"。 */
+/* RT 线程探针计数器：默认绝不在 RT 线程中执行文件 I/O 或 stderr 锁；
+ * 仅在显式定义 ACP_ENABLE_RT_PROBE=1 编译调试版时才落盘状态文件。 */
 static void ACPMic_ProbeEnter(UInt32 inFrames)
 {
     gProbe_Calls++;
     gProbe_Frames += inFrames;
 
+#ifdef ACP_ENABLE_RT_PROBE
     if (gProbe_Calls % 50 != 0) return;
 
-    /* 同时写 stderr：进 coreaudiod 的日志流，用
-     *   log show --last 2m --predicate 'process == "coreaudiod"' | grep ACPMic
-     * 就能看到；文件因沙箱写不进去时这条依然有效。 */
-    fprintf(stderr, "ACPMic: probe calls=%llu frames=%llu conn=%u active=%d wb=%llu rb=%llu "
-                    "starved=%llu notready=%llu gain=%.2f gate=%.3f peak=%.4f\n",
-            (unsigned long long)gProbe_Calls, (unsigned long long)gProbe_Frames,
-            (unsigned)gCapture_Connect, gCapture_Active ? 1 : 0,
-            (unsigned long long)gCapture_WriteBytes, (unsigned long long)gCapture_ReadBytes,
-            (unsigned long long)gCapture_StarvedCycles, (unsigned long long)gProbe_SilentNotReady,
-            (double)gAGC_Gain, (double)gGateGain, (double)gProbe_Peak);
+    AcpDspTelemetry tm;
+    memset(&tm, 0, sizeof(tm));
+    if (gDSP != NULL) acp_dsp_get_telemetry(gDSP, &tm);
 
     FILE *f = fopen("/Users/Shared/acpmic-hal-status.txt", "w");
     if (f == NULL) return;
-
     fprintf(f, "ACPMic HAL 状态  (每 50 次取数刷新一次)\n");
     fprintf(f, "取数次数        : %llu  累计帧 %llu\n",
             (unsigned long long)gProbe_Calls, (unsigned long long)gProbe_Frames);
-    fprintf(f, "kext 连接       : %s (handle %u)\n", gCapture_Connect ? "已连接" : "未连接",
-            (unsigned)gCapture_Connect);
-    fprintf(f, "采集激活        : %s\n", gCapture_Active ? "是" : "否");
-    fprintf(f, "环地址/大小     : %p / %llu\n", (void *)gCapture_Ring,
-            (unsigned long long)gCapture_RingSize);
-    fprintf(f, "writeBytes      : %llu\n", (unsigned long long)gCapture_WriteBytes);
-    fprintf(f, "readBytes       : %llu\n", (unsigned long long)gCapture_ReadBytes);
-    fprintf(f, "数据不足周期    : %llu (历史 %llu)\n",
-            (unsigned long long)gCapture_StarvedCycles, (unsigned long long)gProbe_SilentStarved);
-    fprintf(f, "未就绪周期      : %llu\n", (unsigned long long)gProbe_SilentNotReady);
-    fprintf(f, "静音/音量       : %s / %.2f\n", gMute_Input_Master_Value ? "静音" : "不静音",
-            (double)gVolume_Input_Master_Value);
-    fprintf(f, "增益 AGC/门     : %.2f / %.3f\n", (double)gAGC_Gain, (double)gGateGain);
-    fprintf(f, "噪声底/语音包络 : %.6f / %.6f\n", (double)gNoiseFloor, (double)gSpeechEnv);
+    fprintf(f, "writeBytes/read : %llu / %llu\n",
+            (unsigned long long)gCapture_WriteBytes, (unsigned long long)gCapture_ReadBytes);
+    fprintf(f, "数据不足/未就绪 : %llu / %llu\n",
+            (unsigned long long)gProbe_SilentStarved, (unsigned long long)gProbe_SilentNotReady);
+    fprintf(f, "AGC/Exp/calR    : %.2f / %.2f / %.3f\n",
+            (double)tm.agc_gain, (double)tm.expander_gain, (double)tm.cal_gain_r);
+    fprintf(f, "底噪/SNR/相干   : %.6f / %.1f dB / %+.2f  VAD=%d\n",
+            (double)tm.noise_rms, (double)tm.snr_db, (double)tm.coherence_mid, tm.vad_active ? 1 : 0);
     fprintf(f, "输出峰值        : %.6f\n", (double)gProbe_Peak);
     fclose(f);
+#endif
 }
 
 static void ACPMic_UpdateHostClock(void)
@@ -443,9 +373,30 @@ static void ACPMic_UpdateHostClock(void)
     gDevice_HostTicksPerFrame = hostClockFrequency / (Float64)kDevice_SampleRate;
 }
 
-/* 按当前锚点算出 (sampleTime, hostTime)。调用者需持有 gDevice_TimeMutex。 */
-static kern_return_t ACPMic_FetchStatusLocked(UInt64 *outWriteBytes);   /* 定义在后面 */
+/* 硬件时钟复位与刷新辅助（严格遵守锁序：IOMutex -> TimeMutex）。 */
+static void ACPMic_ResetHWClock(void)
+{
+    pthread_mutex_lock(&gDevice_TimeMutex);
+    gHWClk_Primed           = false;
+    gHWClk_Wraps            = 0;
+    gHWClk_LastPos          = 0;
+    gHWClk_HasSample        = false;
+    gHWClk_CachedWriteBytes = 0;
+    gHWClk_CachedHostTime   = 0;
+    pthread_mutex_unlock(&gDevice_TimeMutex);
+}
 
+static void ACPMic_UpdateHWClockSample(UInt64 inWriteBytes, UInt64 inHostTime)
+{
+    pthread_mutex_lock(&gDevice_TimeMutex);
+    gHWClk_CachedWriteBytes = inWriteBytes;
+    gHWClk_CachedHostTime   = inHostTime;
+    gHWClk_HasSample        = true;
+    pthread_mutex_unlock(&gDevice_TimeMutex);
+}
+
+/* 按当前锚点算出 (sampleTime, hostTime)。调用者需持有 gDevice_TimeMutex。
+ * 彻底消除跨锁调用 IOKit IPC 的竞态：直接使用 DoIO 顺手缓存的硬件位置快照。 */
 static void ACPMic_ComputeTimeStampLocked(UInt64 inNow, Float64 *outSampleTime, UInt64 *outHostTime)
 {
     UInt64 ticksPerPeriod = (UInt64)llround(gDevice_HostTicksPerFrame * (Float64)kDevice_ZeroTimeStampPeriod);
@@ -454,43 +405,34 @@ static void ACPMic_ComputeTimeStampLocked(UInt64 inNow, Float64 *outSampleTime, 
         ticksPerPeriod = 1;
     }
 
-    /* ---- 优先用硬件位置校准 ----
-     * writeBytes 是 kext 累计写入软件环的字节数，除以每帧字节数就是"已经产生了多少帧"，
-     * 对零时间戳周期取模就是当前相位。它由 PDM 硬件时钟驱动，不受 host 时钟漂移影响。 */
-    if (gCapture_Active && gCapture_Connect != 0)
+    if (gHWClk_HasSample)
     {
-        UInt64 writeBytes = 0;
-        if (ACPMic_FetchStatusLocked(&writeBytes) == KERN_SUCCESS)
+        UInt64 posFrames = (gHWClk_CachedWriteBytes / kDevice_BytesPerFrame) % kDevice_ZeroTimeStampPeriod;
+        UInt64 sampleHost = gHWClk_CachedHostTime;
+        UInt64 back = (UInt64)((Float64)posFrames * gDevice_HostTicksPerFrame);
+        UInt64 observed = (sampleHost > back) ? (sampleHost - back) : sampleHost;
+
+        if (!gHWClk_Primed)
         {
-            UInt64 posFrames = (writeBytes / kDevice_BytesPerFrame) % kDevice_ZeroTimeStampPeriod;
-
-            /* 把"观察到相位的这一刻"倒推回周期边界 */
-            UInt64 back = (UInt64)((Float64)posFrames * gDevice_HostTicksPerFrame);
-            UInt64 observed = (inNow > back) ? (inNow - back) : inNow;
-
-            if (!gHWClk_Primed)
-            {
-                gHWClk_WrapHostTime = observed;
-                gHWClk_Primed = true;
-            }
-            else if (posFrames < gHWClk_LastPos)
-            {
-                /* 相位回绕 = 新周期开始。用 1/8 的权重向观测值修正，
-                 * 吸收 syscall 抖动，同时不让速率跟着抖。 */
-                gHWClk_Wraps++;
-                Float64 predicted = (Float64)gHWClk_WrapHostTime + (Float64)ticksPerPeriod;
-                Float64 error     = (Float64)observed - predicted;
-                gHWClk_WrapHostTime = (UInt64)(predicted + error / 8.0);
-            }
-            gHWClk_LastPos = posFrames;
-
-            *outSampleTime = (Float64)(gHWClk_Wraps * (UInt64)kDevice_ZeroTimeStampPeriod);
-            *outHostTime   = gHWClk_WrapHostTime;
-            return;
+            gHWClk_WrapHostTime = observed;
+            gHWClk_Primed = true;
         }
+        else if (posFrames < gHWClk_LastPos)
+        {
+            /* 相位回绕 = 新周期开始。用 1/8 权重平滑修正，吸收 10 ms 定时器抖动。 */
+            gHWClk_Wraps++;
+            Float64 predicted = (Float64)gHWClk_WrapHostTime + (Float64)ticksPerPeriod;
+            Float64 error     = (Float64)observed - predicted;
+            gHWClk_WrapHostTime = (UInt64)(predicted + error / 8.0);
+        }
+        gHWClk_LastPos = posFrames;
+
+        *outSampleTime = (Float64)(gHWClk_Wraps * (UInt64)kDevice_ZeroTimeStampPeriod);
+        *outHostTime   = gHWClk_WrapHostTime;
+        return;
     }
 
-    /* ---- 兜底：kext 没连上时退回纯主机时钟 ---- */
+    /* ---- 兜底：尚未有硬件样本时退回纯主机时钟 ---- */
     UInt64 elapsed = (inNow > gDevice_AnchorHostTime) ? (inNow - gDevice_AnchorHostTime) : 0;
     UInt64 periods = elapsed / ticksPerPeriod;
 
@@ -552,9 +494,7 @@ static void ACPMic_CloseCaptureLocked(Boolean inStopFirst)
     gCapture_Active     = false;
     gCapture_Primed     = false;
     gCapture_StarvedCycles = 0;
-    gHWClk_Primed       = false;
-    gHWClk_Wraps        = 0;
-    gHWClk_LastPos      = 0;
+    ACPMic_ResetHWClock();
 }
 
 /* 找服务 → 打开用户客户端 → Info → Init → 映射软件环 → Arm → Ring → Start。
@@ -661,150 +601,30 @@ static int ACPMic_StartCaptureLocked(void)
     gCapture_StarvedCycles = 0;
     gCapture_LoggedStarved = false;
     gCapture_LoggedBacklog = false;
-    ACPMic_ResetDCBlocker();
+    ACPMic_ResetDSPState();
+    ACPMic_LoadOptionalModeNonRT();
     gCapture_SkipFrames = kStartupSkipFrames;
     gCapture_FadeFrames = kStartupFadeFrames;
 
-    /* 新的一次采集 = 新的时间轴：重新用硬件位置校准 */
-    gHWClk_Primed   = false;
-    gHWClk_Wraps    = 0;
-    gHWClk_LastPos  = 0;
-    gGateOpen       = false;
-    gGateHold       = 0;
-    gGateGain       = 1.0f;
-    gSpeechEnv      = 0.02f;
+    /* 新的一次采集 = 新的时间轴：在 TimeMutex 下重置硬件时钟状态 */
+    ACPMic_ResetHWClock();
 
     ACPMic_Log("采集已启动：软件环 %u 字节，DMA 环 %u 字节，page %u",
                (unsigned)size, (unsigned)info[0], (unsigned)info[2]);
     return 0;
 }
 
-#pragma mark - DSP
-
-/* 软限幅：|x| <= knee 时原样通过；超过 knee 用 tanh 平滑逼近 1.0。
- * 硬切会在过载时产生大量高频谐波（听起来是刺耳的"炸"），软限幅只是温和压缩。 */
-static inline Float32 ACPMic_Clip(Float32 inValue)
-{
-    if (inValue != inValue) return 0.0f;          /* NaN 保护：一旦出现会污染整条链路 */
-
-    Float32 sign = (inValue < 0.0f) ? -1.0f : 1.0f;
-    Float32 mag  = (inValue < 0.0f) ? -inValue : inValue;
-    if (mag <= kSoftKnee) return inValue;
-
-    /* knee 之上把剩余 0.25 的余量用 tanh 曲线吃掉 */
-    Float32 over = (mag - kSoftKnee) / (1.0f - kSoftKnee);
-    Float32 soft = kSoftKnee + (1.0f - kSoftKnee) * tanhf(over);
-    return sign * soft;
-}
-
-/* 把 S32 原始样本转成 float，做 DC 阻断 → 增益 → 限幅。
- * 注意 DC 阻断必须作用在"未乘增益"的信号上，状态跨 buffer 连续。 */
-/* RBJ 二阶高通系数（48 kHz 固定采样率） */
-static void ACPMic_InitHighPass(void)
-{
-    const Float32 fs = 48000.0f;
-    Float32 w0    = 2.0f * (Float32)M_PI * kHighPassHz / fs;
-    Float32 cosw0 = cosf(w0);
-    Float32 sinw0 = sinf(w0);
-    Float32 alpha = sinw0 / (2.0f * kHighPassQ);
-
-    Float32 a0 = 1.0f + alpha;
-    gHP_B0 = (1.0f + cosw0) / 2.0f / a0;
-    gHP_B1 = -(1.0f + cosw0) / a0;
-    gHP_B2 = gHP_B0;
-    gHP_A1 = -2.0f * cosw0 / a0;
-    gHP_A2 = (1.0f - alpha) / a0;
-    gHP_Ready = true;
-}
-
-/* RBJ peaking（presence 提升） */
-static void ACPMic_InitPresence(void)
-{
-    const Float32 fs = 48000.0f;
-    Float32 A     = powf(10.0f, kPresenceDb / 40.0f);
-    Float32 w0    = 2.0f * (Float32)M_PI * kPresenceHz / fs;
-    Float32 cosw0 = cosf(w0);
-    Float32 sinw0 = sinf(w0);
-    Float32 alpha = sinw0 / (2.0f * kPresenceQ);
-
-    Float32 a0 = 1.0f + alpha / A;
-    gPK_B0 = (1.0f + alpha * A) / a0;
-    gPK_B1 = (-2.0f * cosw0) / a0;
-    gPK_B2 = (1.0f - alpha * A) / a0;
-    gPK_A1 = (-2.0f * cosw0) / a0;
-    gPK_A2 = (1.0f - alpha / A) / a0;
-    gPK_Ready = true;
-}
-
-static inline Float32 ACPMic_ProcessSample(UInt32 inChannel, int32_t inSample, Float32 inGain)
-{
-    /* 除以 2^31 而不是 2^31-1，这样 -2^31 也能落在 [-1, 1) */
-    Float32 x = (Float32)inSample * (1.0f / 2147483648.0f);
-
-    /* 每个声道的第一帧只用来对齐直流基准，不输出 */
-    if (!gDC_Primed[inChannel])
-    {
-        gDC_X1[inChannel] = 0.0f;      /* 一阶高通的输入是 hp，不是原始 x */
-        gDC_Y1[inChannel] = 0.0f;
-        gDC_Primed[inChannel] = true;
-        return 0.0f;
-    }
-
-    /* 二阶高通（90 Hz），先把风扇/空调那层低频隆隆声削掉，
-     * 再交给一阶 DC 阻断兜底（防止残余直流把 AGC 骗到最大增益）。 */
-    if (!gHP_Ready)
-    {
-        ACPMic_InitHighPass();
-    }
-    Float32 hp = gHP_B0 * x + gHP_B1 * gHP_X1[inChannel] + gHP_B2 * gHP_X2[inChannel]
-               - gHP_A1 * gHP_Y1[inChannel] - gHP_A2 * gHP_Y2[inChannel];
-    gHP_X2[inChannel] = gHP_X1[inChannel];
-    gHP_X1[inChannel] = x;
-    gHP_Y2[inChannel] = gHP_Y1[inChannel];
-    gHP_Y1[inChannel] = hp;
-
-    /* 一阶高通：y[n] = in[n] - in[n-1] + R * y[n-1]
-     * 注意这里的 in 必须是二阶高通的输出 hp，不能是原始 x：
-     * 一阶高通的传输函数里 1/(1-R) 是个大增益（R=0.9995 时是 2000），
-     * 如果前面留着原始信号的直流，稳态输出会变成 -2000×直流 的一个常数偏置。 */
-    Float32 y = hp - gDC_X1[inChannel] + kDCBlockPole * gDC_Y1[inChannel];
-
-    /* 把极小的值压成 0，避免 x86 上的 denormal 让 IO 线程变慢（听不见但很吃 CPU） */
-    if (y > -1.0e-20f && y < 1.0e-20f)
-    {
-        y = 0.0f;
-    }
-
-    gDC_X1[inChannel] = hp;
-    gDC_Y1[inChannel] = y;
-
-    /* presence：+4 dB @ 3 kHz，把字头/辅音抬起来，
-     * 否则 100–300 Hz 的厅堂感会盖住清晰度（听感就是"模糊"）。 */
-    if (!gPK_Ready)
-    {
-        ACPMic_InitPresence();
-    }
-    Float32 pk = gPK_B0 * y + gPK_B1 * gPK_X1[inChannel] + gPK_B2 * gPK_X2[inChannel]
-               - gPK_A1 * gPK_Y1[inChannel] - gPK_A2 * gPK_Y2[inChannel];
-    gPK_X2[inChannel] = gPK_X1[inChannel];
-    gPK_X1[inChannel] = y;
-    gPK_Y2[inChannel] = gPK_Y1[inChannel];
-    gPK_Y1[inChannel] = pk;
-
-    return ACPMic_Clip(pk * inGain);
-}
-
 #pragma mark - 填充输入缓冲
 
-/* 一次 IO 周期：从 writeBytes 增量里取数据填进 HAL 给的 float32 交错缓冲。
- * 调用者需持有 gDevice_IOMutex。 */
+/* 一次 IO 周期：从 writeBytes 增量里取数据经 acp_dsp（双麦波束成形 + MCRA-2 底噪 + AGC）
+ * 填进 HAL 给的 float32 交错缓冲。调用者需持有 gDevice_IOMutex。 */
 static void ACPMic_FillInputBufferLocked(UInt32 inFrames, Float32 *outBuffer)
 {
     const size_t silenceBytes = (size_t)inFrames * kDevice_Channels * sizeof(Float32);
 
     ACPMic_ProbeEnter(inFrames);
 
-    if (gCapture_Ring == NULL || gCapture_Connect == 0 || !gCapture_Active)
+    if (gCapture_Ring == NULL || gCapture_Connect == 0 || !gCapture_Active || gDSP == NULL)
     {
         memset(outBuffer, 0, silenceBytes);
         gProbe_SilentNotReady++;
@@ -818,15 +638,15 @@ static void ACPMic_FillInputBufferLocked(UInt32 inFrames, Float32 *outBuffer)
         gProbe_SilentNotReady++;
         return;
     }
+    gCapture_WriteBytes = writeBytes;
+    ACPMic_UpdateHWClockSample(writeBytes, mach_absolute_time());
 
-    /* writeBytes 变小说明 kext 被重新 Start 过（它会把计数归零），重新对齐，
-     * 并且清掉 DC 状态，否则新旧信号拼接处会有一下爆音。 */
+    /* writeBytes 变小说明 kext 被重新 Start 过（它会把计数归零），重新对齐并重置 DSP */
     if (writeBytes < gCapture_ReadBytes)
     {
         gCapture_ReadBytes = writeBytes;
         gCapture_Primed = false;
-        ACPMic_ResetDCBlocker();
-        /* kext 重新 Start 过，等于一次新采集：同样要丢掉开头那段不稳定的样本 */
+        ACPMic_ResetDSPState();
         gCapture_SkipFrames = kStartupSkipFrames;
         gCapture_FadeFrames = kStartupFadeFrames;
     }
@@ -870,8 +690,7 @@ static void ACPMic_FillInputBufferLocked(UInt32 inFrames, Float32 *outBuffer)
         ACPMic_Log("预缓冲就绪：%llu 帧可用", (unsigned long long)(available / kDevice_BytesPerFrame));
     }
 
-    /* 真的断粮：本周期整块静音，但不清空已有数据，下个周期补上。
-     * 这样只在 kext 卡住时才会出现静音，而不会周期性掉样本。 */
+    /* 真的断粮：本周期整块静音，但不清空已有数据，下个周期补上 */
     if (available < needBytes)
     {
         memset(outBuffer, 0, silenceBytes);
@@ -889,174 +708,71 @@ static void ACPMic_FillInputBufferLocked(UInt32 inFrames, Float32 *outBuffer)
     }
     gCapture_StarvedCycles = 0;
 
-    /* 先按"单位增益"填进去（只做 DC 阻断），AGC 与限幅在本函数末尾统一做。
-     * 这样同一块数据只需扫一遍就能算出这一块的 RMS，不必额外缓冲。 */
-    const Float32 unity = 1.0f;
+    Boolean muted = atomic_load_explicit(&gMute_Input_Master_Value, memory_order_relaxed);
+    Float32 vol   = atomic_load_explicit(&gVolume_Input_Master_Value, memory_order_relaxed);
+    Float32 masterGain = muted ? 0.0f : vol;
 
     UInt32 framesLeft = inFrames;
     Float32 *dst = outBuffer;
-    Float32 *procStart = NULL;      /* 第一个真正参与 DSP 的样本位置（跳过静音之后） */
-    UInt32   procFrames = 0;
 
     while (framesLeft > 0)
     {
         UInt32 offset = (UInt32)(gCapture_ReadBytes % gCapture_RingSize);
-
-        /* 环尾可能把一个 buffer 截断，先算这一段能连续读多少帧 */
         UInt32 contiguous = (UInt32)((gCapture_RingSize - offset) / kDevice_BytesPerFrame);
         if (contiguous == 0)
         {
-            gCapture_ReadBytes += kDevice_BytesPerFrame;   /* 理论上不会发生，防御一下 */
+            gCapture_ReadBytes += kDevice_BytesPerFrame;
             continue;
         }
 
         UInt32 frames = (framesLeft < contiguous) ? framesLeft : contiguous;
         const int32_t *src = (const int32_t *)(const void *)(gCapture_Ring + offset);
 
-        UInt32 i = 0;
+        UInt32 processed = 0;
 
-        /* 1) 开头那段样本直接丢掉（只输出静音），只推进读指针。
-         *    它们包含 PDM 刚使能时的残余跳变，正是偶发爆音的来源。 */
+        /* 1) 开头丢弃段：只输出静音并推进读指针 */
         if (gCapture_SkipFrames > 0)
         {
             UInt32 skip = (frames < gCapture_SkipFrames) ? frames : gCapture_SkipFrames;
             memset(dst, 0, (size_t)skip * kDevice_Channels * sizeof(Float32));
             gCapture_SkipFrames -= skip;
-            i += skip;
+            processed += skip;
             dst += skip * kDevice_Channels;
         }
 
-        /* 2) 剩下的正常输出，前 20 ms 用一个线性斜坡淡入 */
-        for (; i < frames; i++)
+        /* 2) 正常进入 acp_dsp：固定 256-hop STFT 内部解耦任意 BufferFrameSize，
+         *    前 20 ms 淡入期冻结底噪更新，防止淡入近零帧砸塌底噪估计。 */
+        if (processed < frames)
         {
-            Float32 fade = 1.0f;
-            if (gCapture_FadeFrames > 0)
+            UInt32 rem = frames - processed;
+            bool inFade = (gCapture_FadeFrames > 0);
+            acp_dsp_process_s32(gDSP, src + processed * 2, dst, rem, masterGain, inFade);
+
+            if (inFade)
             {
-                fade = 1.0f - ((Float32)gCapture_FadeFrames / (Float32)kStartupFadeFrames);
-                gCapture_FadeFrames--;
+                for (UInt32 i = 0; i < rem; i++)
+                {
+                    Float32 fade = 1.0f;
+                    if (gCapture_FadeFrames > 0)
+                    {
+                        fade = 1.0f - ((Float32)gCapture_FadeFrames / (Float32)kStartupFadeFrames);
+                        gCapture_FadeFrames--;
+                    }
+                    dst[i * 2 + 0] *= fade;
+                    dst[i * 2 + 1] *= fade;
+                }
             }
 
-            if (!procStart) procStart = dst;
-
-            dst[0] = ACPMic_ProcessSample(0, src[i * 2 + 0], unity * fade);
-            dst[1] = ACPMic_ProcessSample(1, src[i * 2 + 1], unity * fade);
-            dst += 2;
-            procFrames++;
+            for (UInt32 i = 0; i < rem * 2; i++)
+            {
+                Float32 a = fabsf(dst[i]);
+                if (a > gProbe_Peak) gProbe_Peak = a;
+            }
+            dst += rem * kDevice_Channels;
         }
 
         gCapture_ReadBytes += (UInt64)frames * kDevice_BytesPerFrame;
-        /* dst 已经在上面逐帧推进过了，这里不能再加一次 */
         framesLeft -= frames;
-    }
-
-    /* ---- AGC + 音量 + 软限幅 ----
-     * 用本块的实际 RMS 去调整增益：这一块是"测量块"，先按 unity 填好再整体缩放，
-     * 所以不会有"半块旧增益、半块新增益"的咔哒声。 */
-    if (procStart != NULL && procFrames > 0)
-    {
-        const UInt32 n = procFrames * kDevice_Channels;
-
-        double ss = 0.0;
-        for (UInt32 i = 0; i < n; i++)
-        {
-            double v = (double)procStart[i];
-            ss += v * v;
-        }
-        Float32 rms = (Float32)sqrt(ss / (double)n);
-
-        /* 噪声底：掉下去要快（真实环境变安静了要立刻跟上），
-         * 涨上去要极慢（避免把一句话的尾音当成新噪声底往上抬）。 */
-        if (rms < gNoiseFloor)
-        {
-            gNoiseFloor += (rms - gNoiseFloor) * 0.20f;
-        }
-        else
-        {
-            gNoiseFloor += (rms - gNoiseFloor) * 0.0008f;
-        }
-
-        /* 迟滞比较：开门用 2.5×噪声底，关门要等到 1.4×噪声底，
-         * 否则话音一落、RMS 掉到阈值下面，门立刻开始关，尾音就被切掉了。 */
-        Float32 openThresh  = gNoiseFloor * kGateSpeechRatio;
-        Float32 closeThresh = gNoiseFloor * kGateCloseRatio;
-        if (closeThresh < kGateMinRMS * 0.5f) closeThresh = kGateMinRMS * 0.5f;
-
-        Boolean speech;
-        if (!gGateOpen)
-        {
-            speech = (rms > openThresh) && (rms > kGateMinRMS);
-            if (speech) gGateHold = kGateHoldBlocks;
-        }
-        else
-        {
-            if (rms > closeThresh)
-            {
-                speech     = true;
-                gGateHold  = kGateHoldBlocks;      /* 还有声音就续期 */
-            }
-            else if (gGateHold > 0)
-            {
-                speech = true;                     /* 保持期内继续放行 */
-                gGateHold--;
-            }
-            else
-            {
-                speech = false;
-            }
-        }
-
-        if (speech && !gGateOpen)
-        {
-            gGateOpen = true;
-        }
-        else if (!speech && gGateOpen && gGateHold == 0)
-        {
-            gGateOpen = false;
-        }
-
-        /* AGC 不用逐块 RMS，而是跟踪一个"说话电平包络"：
-         * 遇到更响的立刻跟上去，之后以约 7 秒的时间常数慢慢回落。
-         * 这样句尾即使变轻，增益也不会跟着抬（不会抽），
-         * 换个人说话或换房间时，几秒内就能重新标定。
-         * 逐块 RMS 驱动的 AGC 会在音节之间反复上下，是"模糊"和"抽气"的根源。 */
-        if (speech && rms > gSpeechEnv)
-        {
-            gSpeechEnv = rms;
-        }
-        else
-        {
-            gSpeechEnv *= 0.999f;
-            if (gSpeechEnv < 1.0e-5f) gSpeechEnv = 1.0e-5f;
-        }
-
-        {
-            Float32 desired = kAGC_TargetRMS / gSpeechEnv;
-            if (desired < kAGC_MinGain) desired = kAGC_MinGain;
-            if (desired > kAGC_MaxGain) desired = kAGC_MaxGain;
-
-            /* 往下压快一些（防削波），往上抬慢一些（防噪声被抬起来） */
-            Float32 coef = (desired < gAGC_Gain) ? 0.15f : 0.03f;
-            gAGC_Gain += (desired - gAGC_Gain) * coef;
-        }
-
-        /* 门限：开口要快（一个块内基本打开），关闭慢一些（约 200 ms），听感自然 */
-        /* 开口快（一块内基本全开），关闭慢（约 500 ms 落下），
-         * 再叠加前面的 320 ms 保持，尾音就完整了。 */
-        Float32 gateTarget = speech ? 1.0f : kGateIdleGain;
-        gGateGain += (gateTarget - gGateGain) * (speech ? 0.5f : 0.02f);
-
-        /* 再给一个"噪声不许被放大超过 ceiling"的硬上限 */
-        Float32 gainCeil = kGateNoiseCeiling / ((gNoiseFloor > 1.0e-6f) ? gNoiseFloor : 1.0e-6f);
-        Float32 agc = (gAGC_Gain < gainCeil) ? gAGC_Gain : gainCeil;
-
-        Float32 outGain = gMute_Input_Master_Value ? 0.0f : (agc * gGateGain * gVolume_Input_Master_Value);
-
-        for (UInt32 i = 0; i < n; i++)
-        {
-            procStart[i] = ACPMic_Clip(procStart[i] * outGain);
-            Float32 a = (procStart[i] < 0.0f) ? -procStart[i] : procStart[i];
-            if (a > gProbe_Peak) gProbe_Peak = a;
-        }
     }
 }
 
@@ -1246,7 +962,15 @@ static OSStatus ACPMic_Initialize(AudioServerPlugInDriverRef inDriver, AudioServ
     gDevice_AnchorSampleTime = 0.0;
     pthread_mutex_unlock(&gDevice_TimeMutex);
 
-    ACPMic_Log("插件已加载（%s，%u Hz / %u ch / float32，输入专用）",
+    /* 预分配双麦波束成形 + MCRA-2 DSP 状态（RT 线程零 malloc） */
+    if (gDSP == NULL)
+    {
+        AcpDspConfig dspCfg;
+        acp_dsp_default_config(&dspCfg);
+        gDSP = acp_dsp_create(&dspCfg);
+    }
+
+    ACPMic_Log("插件已加载（%s，%u Hz / %u ch / float32，双麦 GSC 波束成形 + MCRA-2 底噪）",
                kDevice_Name_String, (unsigned)kDevice_SampleRate, (unsigned)kDevice_Channels);
     return 0;
 }
@@ -1937,7 +1661,7 @@ static OSStatus ACPMic_GetDevicePropertyData(const AudioObjectPropertyAddress *i
             return 0;
 
         case kAudioDevicePropertyLatency:
-            ACPMic_SetUInt32Property(0, outDataSize, outData);
+            ACPMic_SetUInt32Property(kDevice_ReportedLatencyFrames, outDataSize, outData);
             return 0;
 
         case kAudioDevicePropertySafetyOffset:
@@ -1958,7 +1682,8 @@ static OSStatus ACPMic_GetDevicePropertyData(const AudioObjectPropertyAddress *i
             return 0;
 
         case kAudioDevicePropertyBufferFrameSize:
-            ACPMic_SetUInt32Property(gDevice_BufferFrameSize, outDataSize, outData);
+            ACPMic_SetUInt32Property(atomic_load_explicit(&gDevice_BufferFrameSize, memory_order_relaxed),
+                                     outDataSize, outData);
             return 0;
 
         case kAudioDevicePropertyBufferFrameSizeRange:
@@ -2151,7 +1876,9 @@ static OSStatus ACPMic_GetControlPropertyData(AudioObjectID inObjectID,
         case kAudioObjectPropertyBaseClass:
             ACPMic_SetUInt32Property(inObjectID == kObjectID_DataSource_Input
                                      ? kAudioSelectorControlClassID
-                                     : kAudioLevelControlClassID, outDataSize, outData);
+                                     : (inObjectID == kObjectID_Mute_Input_Master
+                                        ? kAudioBooleanControlClassID
+                                        : kAudioLevelControlClassID), outDataSize, outData);
             return 0;
         case kAudioObjectPropertyClass:
             ACPMic_SetUInt32Property(inObjectID == kObjectID_DataSource_Input
@@ -2182,7 +1909,7 @@ static OSStatus ACPMic_GetControlPropertyData(AudioObjectID inObjectID,
                 {
                     return kAudioHardwareBadPropertySizeError;
                 }
-                *(Float32 *)outData = gVolume_Input_Master_Value;
+                *(Float32 *)outData = atomic_load_explicit(&gVolume_Input_Master_Value, memory_order_relaxed);
                 *outDataSize = sizeof(Float32);
                 return 0;
 
@@ -2191,7 +1918,8 @@ static OSStatus ACPMic_GetControlPropertyData(AudioObjectID inObjectID,
                 {
                     return kAudioHardwareBadPropertySizeError;
                 }
-                *(Float32 *)outData = ACPMic_ScalarToDecibels(gVolume_Input_Master_Value);
+                *(Float32 *)outData = ACPMic_ScalarToDecibels(
+                    atomic_load_explicit(&gVolume_Input_Master_Value, memory_order_relaxed));
                 *outDataSize = sizeof(Float32);
                 return 0;
 
@@ -2263,7 +1991,7 @@ static OSStatus ACPMic_GetControlPropertyData(AudioObjectID inObjectID,
                 {
                     item = *(const UInt32 *)inQualifierData;
                 }
-                if (item != 0)
+                if (item != 0 && item != (UInt32)kACPImic_DataSourceIMic)
                 {
                     return kAudioHardwareIllegalOperationError;
                 }
@@ -2283,7 +2011,8 @@ static OSStatus ACPMic_GetControlPropertyData(AudioObjectID inObjectID,
     if (inObjectID == kObjectID_Mute_Input_Master
         && inAddress->mSelector == kAudioBooleanControlPropertyValue)
     {
-        ACPMic_SetUInt32Property(gMute_Input_Master_Value ? 1 : 0, outDataSize, outData);
+        Boolean muted = atomic_load_explicit(&gMute_Input_Master_Value, memory_order_relaxed);
+        ACPMic_SetUInt32Property(muted ? 1 : 0, outDataSize, outData);
         return 0;
     }
 
@@ -2366,7 +2095,7 @@ static OSStatus ACPMic_SetPropertyData(AudioServerPlugInDriverRef inDriver, Audi
                 UInt32 frames = *(const UInt32 *)inData;
                 if (frames < kDevice_MinBufferFrames) frames = kDevice_MinBufferFrames;
                 if (frames > kDevice_MaxBufferFrames) frames = kDevice_MaxBufferFrames;
-                gDevice_BufferFrameSize = frames;
+                atomic_store_explicit(&gDevice_BufferFrameSize, frames, memory_order_relaxed);
 
                 AudioObjectPropertyAddress changed = *inAddress;
                 ACPMic_NotifyPropertyChanged(kObjectID_Device, 1, &changed);
@@ -2439,7 +2168,7 @@ static OSStatus ACPMic_SetPropertyData(AudioServerPlugInDriverRef inDriver, Audi
 
         case kObjectID_Volume_Input_Master:
         {
-            Float32 newScalar = gVolume_Input_Master_Value;
+            Float32 newScalar = atomic_load_explicit(&gVolume_Input_Master_Value, memory_order_relaxed);
 
             if (inAddress->mSelector == kAudioLevelControlPropertyScalarValue)
             {
@@ -2464,16 +2193,16 @@ static OSStatus ACPMic_SetPropertyData(AudioServerPlugInDriverRef inDriver, Audi
 
             if (newScalar < 0.0f) newScalar = 0.0f;
             if (newScalar > 1.0f) newScalar = 1.0f;
-            gVolume_Input_Master_Value = newScalar;
+            atomic_store_explicit(&gVolume_Input_Master_Value, newScalar, memory_order_relaxed);
 
             AudioObjectPropertyAddress changed[2] = {
-                *inAddress,
                 { .mSelector = kAudioLevelControlPropertyScalarValue,
+                  .mScope = kAudioObjectPropertyScopeInput,
+                  .mElement = kAudioObjectPropertyElementMain },
+                { .mSelector = kAudioLevelControlPropertyDecibelValue,
                   .mScope = kAudioObjectPropertyScopeInput,
                   .mElement = kAudioObjectPropertyElementMain }
             };
-            changed[0].mScope = kAudioObjectPropertyScopeInput;
-            changed[0].mElement = kAudioObjectPropertyElementMain;
             ACPMic_NotifyPropertyChanged(kObjectID_Volume_Input_Master, 2, changed);
             return 0;
         }
@@ -2485,7 +2214,8 @@ static OSStatus ACPMic_SetPropertyData(AudioServerPlugInDriverRef inDriver, Audi
                 {
                     return kAudioHardwareBadPropertySizeError;
                 }
-                gMute_Input_Master_Value = (*(const UInt32 *)inData) != 0;
+                atomic_store_explicit(&gMute_Input_Master_Value,
+                                      (*(const UInt32 *)inData) != 0, memory_order_relaxed);
 
                 AudioObjectPropertyAddress changed = *inAddress;
                 ACPMic_NotifyPropertyChanged(kObjectID_Mute_Input_Master, 1, &changed);
@@ -2556,7 +2286,7 @@ static OSStatus ACPMic_StopIO(AudioServerPlugInDriverRef inDriver, AudioObjectID
     {
         /* 所有 client 都停了：停 DMA、解映射、关连接，不占着硬件不放 */
         ACPMic_CloseCaptureLocked(true);
-        ACPMic_ResetDCBlocker();
+        ACPMic_ResetDSPState();
     }
     pthread_mutex_unlock(&gDevice_IOMutex);
 

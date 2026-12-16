@@ -1,28 +1,35 @@
 /*
- * ACPCapture.kext —— Phase 1：ACP6.x PDM 内置麦克风采集（仅硬件 + 导出 PCM）
+ * ACPCapture.kext v0.2.0 —— AMD ACP6.x PDM 内置麦克风采集（硬件 DMA + 导出 PCM）
  *
- * 设计要点（照 Linux sound/soc/amd/ps/ps-pdm-dma.c 抄，见 ../refs/linux/）：
- *
+ * 设计要点（对照 Linux sound/soc/amd/ps/ps-pdm-dma.c）：
  *   1. 32 KB 物理连续 DMA 环（8 个 4 KB 页），页表写进 ACP SRAM 0x03800000，
- *      通过 SCRATCH_REG_0 窗口访问（acp63_config_dma）。
- *   2. RINGBUFADDR = 0x04000000（PDM_MEM_WINDOW_START），即 ATU 组 1 映射出的
- *      AXI 窗口；DMA 就往这个"窗口地址"写。
- *   3. CLK_CTRL = 7、MISC_CTRL 增益 3、FIFO_FLUSH 先清一次（消开录爆音），
- *      再 PDM_ENABLE=1 / DMA_ENABLE=1，轮询 DMA_ENABLE bit1 == 2。
- *   4. 10 ms 定时器读 LINEARYPOSITIONCNTR（绝对字节计数），把增量从 DMA 环
- *      搬进 4 MB 的软件环；用户态通过 IOUserClient 映射这 4 MB 直接读。
+ *      通过 SCRATCH_REG_0 窗口访问。
+ *   2. RINGBUFADDR = 0x04000000（PDM_MEM_WINDOW_START），即 ATU 组 1 映射出的 AXI 窗口。
+ *   3. CLK_CTRL = 7、MISC_CTRL 增益 3、NO_OF_CHANNELS = 0 (TWO_CH)、DECIMATION = 2、
+ *      FIFO_FLUSH 先清一次（消开录爆音），再 PDM_ENABLE=1 / DMA_ENABLE=1。
+ *   4. 10 ms 定时器读 64 位 LINEARYPOSITIONCNTR（防高低位撕裂），8 字节帧对齐后搬进
+ *      4 MB 软件环；用户态通过 IOUserClient 映射这 4 MB 直接读。
  *
- * 不做中断（Linux 里最容易 panic 的部分），纯轮询。
+ * v0.2.0 稳定性与性能修复：
+ *   - 修复 timerTick() 在 linear == fLastLinear 时早返回漏重设定时器导致永久停摆的 Bug；
+ *   - 64 位 LINEARPOSITIONCNTR 改用 hi1/lo/hi2 重读循环，消除 3.1 小时 4 GB 回绕撕裂；
+ *   - 掉队保护修正拷贝起点至最新一圈，且强制 8 字节立体声帧对齐防声道错位；
+ *   - 增加 IOCommandGate 串行化 externalMethod 与 timerTick() 并发；
+ *   - kMethodGetStatus 热路径移除高频 publishStatus()（改为 2 秒节流 + 状态切换时发布），
+ *     消除每秒百次 IORegistry 锁与内核堆分配；
+ *   - start() 保持绝对惰性（开机绝不碰硬件寄存器，零硬件复位风险）。
  *
- * 格式：S32_LE / 2ch / 48000 Hz。
+ * 格式：S32_LE / 2ch / 48000 Hz（每帧 8 字节）。
  */
 
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOCommandGate.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/IOUserClient.h>
+#include <kern/clock.h>
 
 #include "acp63_regs.h"
 
@@ -30,22 +37,32 @@
 #define PUB32(key, val)  this->setProperty(key, (unsigned long long)(val), 32)
 #define PUB64(key, val)  this->setProperty(key, (unsigned long long)(val), 64)
 
-static const UInt32 kRingBytes   = 32768;          /* DMA 环：32 KB */
-static const UInt32 kPeriodBytes = 8192;           /* 水位 = 一个周期 */
-static const UInt32 kCapBytes    = 4 * 1024 * 1024;/* 软件环：4 MB ≈ 21 秒 */
-static const UInt32 kMemWindow   = 0x04000000;     /* PDM_MEM_WINDOW_START */
-static const UInt32 kPteBase     = 0x03800000;     /* ACP_SRAM_PTE_OFFSET */
+static const UInt32 kRingBytes       = 32768;             /* DMA 环：32 KB */
+static const UInt32 kPeriodBytes     = 8192;              /* 水位 = 一个周期 */
+static const UInt32 kCapBytes        = 4 * 1024 * 1024;   /* 软件环：4 MB ≈ 10.9 秒 */
+static const UInt32 kMemWindow       = 0x04000000;        /* PDM_MEM_WINDOW_START */
+static const UInt32 kPteBase         = 0x03800000;        /* ACP_SRAM_PTE_OFFSET */
+static const UInt32 kFrameBytes      = 8;                 /* S32_LE × 2ch */
+static const UInt64 kPublishPeriodNs = 2000000000ULL;     /* IORegistry 属性节流 2 s */
 
 enum {
     kMethodGetStatus = 0,   /* out: writeBytes lo, hi, lastLinear, dmaEnable */
     kMethodReset     = 1,
     kMethodStart     = 2,
     kMethodStop      = 3,
-    kMethodInfo      = 4,   /* out: ringBytes, capBytes, pages, pad */
+    kMethodInfo      = 4,   /* out: ringBytes, capBytes, pages */
     kMethodArm       = 5,   /* 只写 PTE（不碰 ATU/环/DMA） */
     kMethodRing      = 6,   /* 只写环缓冲寄存器 + ATU 组使能 */
     kMethodInit      = 7,   /* 映射 BAR + 申请内存（唯一碰硬件的"初始化"） */
-    kMethodSnap      = 8,   /* 把 DMA 环原样拷到软件环（绕开定时器，直接看硬件写了什么） */
+    kMethodSnap      = 8,   /* 把 DMA 环原样拷到软件环（诊断用） */
+    kMethodPublish   = 9,   /* 显式立即刷新 IORegistry 诊断属性 */
+};
+
+struct StatusSnapshot {
+    UInt64 writeBytes;
+    UInt64 lastLinear;
+    UInt32 dmaEnable;
+    bool   needPublish;
 };
 
 class ACPCapture;
@@ -79,56 +96,67 @@ public:
     void stop(IOService *provider) override;
     bool init(OSDictionary *dict = nullptr) override;
 
-    /* 供 user client 调用 */
-    void     timerTick();
-    IOReturn startCapture();
-    IOReturn stopCapture();
-    UInt64   writeBytes() const { return fWriteBytes; }
-    UInt64   lastLinear() const { return fLastLinear; }
-    UInt32   ticks() const { return fTicks; }
-    UInt64   linearNow() const;
-    IOReturn snapshotRing();
-    UInt32   dmaEnable()  const;
-    void     publishStatus();
-    IOMemoryDescriptor *capBuffer() const { return fCapBuf; }
-
-    bool     powerOnAndSetup();
+    /* 经 IOCommandGate 串行化的对外入口 */
     IOReturn initHardware();
     bool     isInit() const { return fInited; }
-    IOReturn programPte();
-    IOReturn ringOnly();
-    IOReturn enableDma();
+    IOReturn startCaptureGated();
+    IOReturn stopCaptureGated();
+    IOReturn programPteGated();
+    IOReturn ringOnlyGated();
+    IOReturn snapshotRingGated();
+    IOReturn getStatusGated(StatusSnapshot *out);
+    IOReturn publishStatusGated();
+
+    IOMemoryDescriptor *capBuffer() const { return fCapBuf; }
 
 private:
-    IOPCIDevice            *fPci    = nullptr;
-    IOMemoryMap            *fMap    = nullptr;
-    volatile UInt8         *fBase   = nullptr;
-    IOByteCount             fBarLen = 0;
+    IOPCIDevice              *fPci      = nullptr;
+    IOMemoryMap              *fMap      = nullptr;
+    volatile UInt8           *fBase     = nullptr;
+    IOByteCount               fBarLen   = 0;
 
-    IOBufferMemoryDescriptor *fDmaBuf = nullptr;   /* 32 KB 物理连续 */
-    IOBufferMemoryDescriptor *fCapBuf = nullptr;   /* 4 MB 软件环 */
-    IOTimerEventSource       *fTimer  = nullptr;
+    IOBufferMemoryDescriptor *fDmaBuf   = nullptr;   /* 32 KB 物理连续 */
+    IOBufferMemoryDescriptor *fCapBuf   = nullptr;   /* 4 MB 软件环 */
+    IOTimerEventSource       *fTimer    = nullptr;
+    IOCommandGate            *fGate     = nullptr;
     IOWorkLoop               *fWorkLoop = nullptr;
-    bool                      fOwnWL  = false;
+    bool                      fOwnWL    = false;
 
-    UInt64 fWriteBytes  = 0;
-    UInt64 fSkipBytes   = 0;
-    UInt64 fLastLinear  = 0;
-    UInt32 fPages       = 0;
-    UInt32 fTicks       = 0;
-    bool   fRunning     = false;
-    bool   fInited      = false;
+    UInt64 fWriteBytes     = 0;
+    UInt64 fSkipRem        = 0;
+    UInt64 fLastLinear     = 0;
+    UInt64 fLastPublishNs  = 0;
+    UInt32 fPages          = 0;
+    UInt32 fTicks          = 0;
+    UInt32 fStallTicks     = 0;
+    UInt32 fOverruns       = 0;
+    UInt32 fLastDmaEnable  = 0;
+    bool   fRunning        = false;
+    bool   fInited         = false;
 
-    UInt32 rd32(UInt32 off) const;
-    void   wr32(UInt32 off, UInt32 val);
-    void   copyOut(UInt64 from, UInt64 to, UInt32 len);
+    UInt32   rd32(UInt32 off) const;
+    void     wr32(UInt32 off, UInt32 val);
+    UInt64   linearNow() const;
+    UInt64   uptimeNs() const;
+    bool     powerOnAndSetup();
+    IOReturn programPteLocked();
+    IOReturn ringOnlyLocked();
+    IOReturn enableDmaLocked();
+    IOReturn startCaptureLocked();
+    IOReturn stopCaptureLocked();
+    IOReturn snapshotRingLocked();
+    void     publishStatusLocked();
+    void     copyOut(UInt64 from, UInt64 to, UInt32 len);
+    void     timerTick();
+
+    static IOReturn gateDispatch(OSObject *owner, void *arg0, void *arg1, void *arg2, void *arg3);
 };
 
 OSDefineMetaClassAndStructors(ACPCapture, IOService)
 OSDefineMetaClassAndStructors(ACPCaptureUserClient, IOUserClient)
 
 /* ------------------------------------------------------------------ */
-/* 寄存器访问                                                          */
+/* 寄存器访问与时间辅助                                                */
 /* ------------------------------------------------------------------ */
 
 UInt32 ACPCapture::rd32(UInt32 off) const
@@ -144,40 +172,32 @@ void ACPCapture::wr32(UInt32 off, UInt32 val)
     OSSynchronizeIO();
 }
 
-UInt32 ACPCapture::dmaEnable() const
-{
-    return rd32(ACP_WOV_PDM_DMA_ENABLE);
-}
-
+/* 64 位线性字节计数器的防撕裂读：避免 3.1 小时 4 GB 回绕时高/低 32 位不一致 */
 UInt64 ACPCapture::linearNow() const
 {
+    for (int i = 0; i < 4; i++) {
+        UInt32 hi1 = rd32(ACP_WOV_RX_LINEARPOSITIONCNTR_HIGH);
+        UInt32 lo  = rd32(ACP_WOV_RX_LINEARPOSITIONCNTR_LOW);
+        UInt32 hi2 = rd32(ACP_WOV_RX_LINEARPOSITIONCNTR_HIGH);
+        if (hi1 == hi2) {
+            return ((UInt64)hi1 << 32) | (UInt64)lo;
+        }
+    }
     return ((UInt64)rd32(ACP_WOV_RX_LINEARPOSITIONCNTR_HIGH) << 32)
          |  (UInt64)rd32(ACP_WOV_RX_LINEARPOSITIONCNTR_LOW);
 }
 
-/* 诊断用：不看位置计数器，直接把 DMA 环整块拷出来。
-   若定时器没跑但硬件确实在写，这里会看到非零样本。 */
-IOReturn ACPCapture::snapshotRing()
+UInt64 ACPCapture::uptimeNs() const
 {
-    if (!fDmaBuf || !fCapBuf) return kIOReturnNotReady;
-    const void *src = fDmaBuf->getBytesNoCopy();
-    void *dst = fCapBuf->getBytesNoCopy();
-    if (!src || !dst) return kIOReturnNotReady;
-    memcpy(dst, src, kRingBytes);
-    fWriteBytes = kRingBytes;
-    setProperty("snapBytes", (unsigned long long)kRingBytes, 32);
-    return kIOReturnSuccess;
+    uint64_t now = 0, ns = 0;
+    clock_get_uptime(&now);
+    absolutetime_to_nanoseconds(now, &ns);
+    return (UInt64)ns;
 }
 
 /* ------------------------------------------------------------------ */
-/* 生命周期                                                            */
+/* 硬件操作（调用者均处于 fWorkLoop / fGate 串行上下文）               */
 /* ------------------------------------------------------------------ */
-
-bool ACPCapture::init(OSDictionary *dict)
-{
-    if (!IOService::init(dict)) return false;
-    return true;
-}
 
 bool ACPCapture::powerOnAndSetup()
 {
@@ -209,8 +229,9 @@ bool ACPCapture::powerOnAndSetup()
     return true;
 }
 
-IOReturn ACPCapture::programPte()
+IOReturn ACPCapture::programPteLocked()
 {
+    if (!fDmaBuf) return kIOReturnNotReady;
     IOPhysicalAddress addr = fDmaBuf->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
     if (!addr) { LOG("拿不到 DMA 物理地址"); return kIOReturnNoMemory; }
 
@@ -225,36 +246,35 @@ IOReturn ACPCapture::programPte()
         val += 8;
         pa  += PAGE_SIZE;
     }
+    /* 读回一次刷掉 posted write，确保页表落地后再启动 DMA */
+    (void)rd32(ACP_SCRATCH_REG_0);
     LOG("PTE: phys=0x%llX pages=%u", (unsigned long long)addr, (unsigned)fPages);
     return kIOReturnSuccess;
 }
 
-IOReturn ACPCapture::ringOnly()
+IOReturn ACPCapture::ringOnlyLocked()
 {
-    wr32(ACP_WOV_RX_RINGBUFADDR,        kMemWindow);
-    wr32(ACP_WOV_RX_RINGBUFSIZE,        kRingBytes);
+    wr32(ACP_WOV_RX_RINGBUFADDR,         kMemWindow);
+    wr32(ACP_WOV_RX_RINGBUFSIZE,         kRingBytes);
     wr32(ACP_WOV_RX_INTR_WATERMARK_SIZE, kPeriodBytes);
-    wr32(ACPAXI2AXI_ATU_CTRL,           1);
+    wr32(ACPAXI2AXI_ATU_CTRL,            1);
     LOG("ring: addr=0x%X size=%u wm=%u ATU_CTRL=%u",
         (unsigned)kMemWindow, (unsigned)kRingBytes, (unsigned)kPeriodBytes,
         (unsigned)rd32(ACPAXI2AXI_ATU_CTRL));
     return kIOReturnSuccess;
 }
 
-IOReturn ACPCapture::enableDma()
+IOReturn ACPCapture::enableDmaLocked()
 {
-    ringOnly();
+    ringOnlyLocked();
 
-    /* PDM 时钟 + 增益（acp63_enable_pdm_clock） */
     wr32(ACP_WOV_CLK_CTRL, ACP_PDM_CLK_FREQ_MASK);
     UInt32 misc = rd32(ACP_WOV_MISC_CTRL);
     misc &= ~(3u << 3);
     misc |=  (3u << 3);                  /* pdm_gain 默认 3 */
     wr32(ACP_WOV_MISC_CTRL, misc);
 
-    /* Linux 在 TRIGGER_START 里写的两个寄存器，之前漏了：
-       TWO_CH -> ch_mask = 0x00；DECIMATION_FACTOR = 2。
-       实测 NO_OF_CHANNELS 保持 1 时，硬件按 4x32-bit 出帧（后两路恒 0x80000000）。 */
+    /* TWO_CH -> ch_mask = 0x00；DECIMATION_FACTOR = 2 */
     wr32(ACP_WOV_PDM_NO_OF_CHANNELS,     0x00);
     wr32(ACP_WOV_PDM_DECIMATION_FACTOR,  2);
 
@@ -266,47 +286,76 @@ IOReturn ACPCapture::enableDma()
     wr32(ACP_WOV_PDM_DMA_ENABLE, 1);
 
     for (int i = 0; i < 100; i++) {
-        if ((rd32(ACP_WOV_PDM_DMA_ENABLE) & 0x02) == 0x02) {
+        UInt32 st = rd32(ACP_WOV_PDM_DMA_ENABLE);
+        if ((st & 0x02) == 0x02) {
+            fLastDmaEnable = st;
             LOG("DMA 已运行（%d ms）", i);
             return kIOReturnSuccess;
         }
         IOSleep(1);
     }
-    LOG("DMA 启动超时：PDM_ENABLE=0x%X DMA_ENABLE=0x%X",
-        rd32(ACP_WOV_PDM_ENABLE), rd32(ACP_WOV_PDM_DMA_ENABLE));
+    fLastDmaEnable = rd32(ACP_WOV_PDM_DMA_ENABLE);
+    LOG("DMA 启动超时：PDM_ENABLE=0x%X DMA_ENABLE=0x%X ERR=0x%X",
+        rd32(ACP_WOV_PDM_ENABLE), fLastDmaEnable, rd32(ACP_WOV_ERROR_STATUS_REGISTER));
     return kIOReturnTimeout;
 }
 
-IOReturn ACPCapture::startCapture()
+IOReturn ACPCapture::startCaptureLocked()
 {
     if (fRunning) return kIOReturnSuccess;
-    if (programPte() != kIOReturnSuccess) return kIOReturnNoMemory;
-    IOReturn r = enableDma();
+    if (programPteLocked() != kIOReturnSuccess) return kIOReturnNoMemory;
+    IOReturn r = enableDmaLocked();
     if (r != kIOReturnSuccess) return r;
-    fLastLinear = ((UInt64)rd32(ACP_WOV_RX_LINEARPOSITIONCNTR_HIGH) << 32)
-                |  (UInt64)rd32(ACP_WOV_RX_LINEARPOSITIONCNTR_LOW);
+
+    fLastLinear = linearNow() & ~((UInt64)kFrameBytes - 1);
     fWriteBytes = 0;
-    /* 前 200 ms 丢弃：FIFO 里残留的陈旧样本会造成开头一声爆音 */
-    fSkipBytes  = (UInt64)(48000 / 5) * 8;
-    fRunning = true;
-    if (fTimer) { fTimer->enable(); fTimer->setTimeoutUS(10000); }
+    /* 前 100 ms 硬件稳定期丢弃（配合 FIFO_FLUSH + 20 ms 稳定及用户态首帧 DC 预热，
+     * 既完全消爆音又把 Siri 开头静音缩短 100 ms） */
+    fSkipRem    = (UInt64)(48000 / 10) * kFrameBytes;
+    fStallTicks = 0;
+    fOverruns   = 0;
+    fRunning    = true;
+
+    if (fTimer) {
+        fTimer->enable();
+        fTimer->setTimeoutUS(10000);
+    }
+    publishStatusLocked();
     LOG("采集已开始 lastLinear=%llu", (unsigned long long)fLastLinear);
     return kIOReturnSuccess;
 }
 
-IOReturn ACPCapture::stopCapture()
+IOReturn ACPCapture::stopCaptureLocked()
 {
     if (!fRunning) return kIOReturnSuccess;
     fRunning = false;
     if (fTimer) fTimer->cancelTimeout();
+
     wr32(ACP_WOV_PDM_DMA_ENABLE, 0x02);
     for (int i = 0; i < 100; i++) {
-        if ((rd32(ACP_WOV_PDM_DMA_ENABLE) & 0x02) == 0) break;
+        UInt32 st = rd32(ACP_WOV_PDM_DMA_ENABLE);
+        fLastDmaEnable = st;
+        if ((st & 0x02) == 0) break;
         IOSleep(1);
     }
     wr32(ACP_WOV_PDM_ENABLE, 0);
     wr32(ACP_WOV_PDM_FIFO_FLUSH, 1);
-    LOG("采集已停止");
+    publishStatusLocked();
+    LOG("采集已停止 ticks=%u stalls=%u overruns=%u",
+        (unsigned)fTicks, (unsigned)fStallTicks, (unsigned)fOverruns);
+    return kIOReturnSuccess;
+}
+
+IOReturn ACPCapture::snapshotRingLocked()
+{
+    if (!fDmaBuf || !fCapBuf) return kIOReturnNotReady;
+    const void *src = fDmaBuf->getBytesNoCopy();
+    void *dst = fCapBuf->getBytesNoCopy();
+    if (!src || !dst) return kIOReturnNotReady;
+    memcpy(dst, src, kRingBytes);
+    fWriteBytes = kRingBytes;
+    setProperty("snapBytes", (unsigned long long)kRingBytes, 32);
+    publishStatusLocked();
     return kIOReturnSuccess;
 }
 
@@ -317,11 +366,11 @@ void ACPCapture::copyOut(UInt64 from, UInt64 to, UInt32 len)
     if (!src || !dst) return;
 
     while (len) {
-        UInt32 so = (UInt32)(from % kRingBytes);
+        UInt32 so  = (UInt32)(from % kRingBytes);
         UInt32 dof = (UInt32)(to % kCapBytes);
-        UInt32 n = len;
+        UInt32 n   = len;
         if (n > kRingBytes - so) n = kRingBytes - so;
-        if (n > kCapBytes - dof)  n = kCapBytes - dof;
+        if (n > kCapBytes - dof) n = kCapBytes - dof;
         memcpy(dst + dof, src + so, n);
         from += n; to += n; len -= n;
     }
@@ -332,37 +381,176 @@ void ACPCapture::timerTick()
     fTicks++;
     if (!fRunning) return;
 
-    UInt64 linear = ((UInt64)rd32(ACP_WOV_RX_LINEARPOSITIONCNTR_HIGH) << 32)
-                  |  (UInt64)rd32(ACP_WOV_RX_LINEARPOSITIONCNTR_LOW);
-    if (linear == fLastLinear) return;
+    /* 按 8 字节（S32_LE × 2ch）向下对齐，彻底杜绝 L/R 声道半帧错位 */
+    UInt64 linear = linearNow() & ~((UInt64)kFrameBytes - 1);
 
-    UInt64 delta = linear - fLastLinear;
-    if (delta > kRingBytes) delta = kRingBytes;     /* 掉队保护：只取一圈 */
-
-    if (fWriteBytes >= fSkipBytes) {
-        copyOut(fLastLinear, fWriteBytes, (UInt32)delta);
+    if (linear == fLastLinear) {
+        /* 关键修复：即使本拍硬件位置未前进，也必须续期定时器，绝不能早返回停摆！ */
+        fStallTicks++;
+        if (fTimer) fTimer->setTimeoutUS(10000);
+        return;
     }
-    fLastLinear  = linear;
-    fWriteBytes += delta;
+
+    if (linear < fLastLinear) {
+        /* 异常计数器回退（例如睡眠唤醒硬件复位）：重同步基准并继续运行 */
+        fLastLinear = linear;
+        fStallTicks++;
+        if (fTimer) fTimer->setTimeoutUS(10000);
+        return;
+    }
+
+    UInt64 delta   = linear - fLastLinear;
+    UInt64 srcFrom = fLastLinear;
+    if (delta > kRingBytes) {
+        /* 掉队保护：从最新一圈起点拷，而非过期的 fLastLinear */
+        srcFrom = linear - kRingBytes;
+        delta   = kRingBytes;
+        fOverruns++;
+    }
+
+    /* 先消费硬件启动丢弃窗口；窗口内不推进 fWriteBytes，避免软件环写入全零 */
+    if (fSkipRem > 0) {
+        if (delta <= fSkipRem) {
+            fSkipRem -= delta;
+            delta = 0;
+        } else {
+            srcFrom += fSkipRem;
+            delta   -= fSkipRem;
+            fSkipRem = 0;
+        }
+    }
+
+    if (delta > 0) {
+        copyOut(srcFrom, fWriteBytes, (UInt32)delta);
+        fWriteBytes += delta;
+    }
+    fLastLinear = linear;
 
     if (fTimer) fTimer->setTimeoutUS(10000);
 }
 
-void ACPCapture::publishStatus()
+void ACPCapture::publishStatusLocked()
 {
-    setProperty("running", (bool)fRunning);
-    setProperty("writeBytes", (unsigned long long)fWriteBytes, 64);
-    setProperty("lastLinear", (unsigned long long)fLastLinear, 64);
-    setProperty("dmaEnable", (unsigned long long)rd32(ACP_WOV_PDM_DMA_ENABLE), 32);
-    setProperty("ticks", (unsigned long long)fTicks, 32);
-    setProperty("linearNow", linearNow(), 64);
-    setProperty("ringAddr", (unsigned long long)rd32(ACP_WOV_RX_RINGBUFADDR), 32);
-    setProperty("ringSize", (unsigned long long)rd32(ACP_WOV_RX_RINGBUFSIZE), 32);
-    setProperty("atuBase", (unsigned long long)rd32(ACPAXI2AXI_ATU_BASE_ADDR_GRP_1), 32);
-    setProperty("atuPage", (unsigned long long)rd32(ACPAXI2AXI_ATU_PAGE_SIZE_GRP_1), 32);
-    setProperty("atuCtrl", (unsigned long long)rd32(ACPAXI2AXI_ATU_CTRL), 32);
-    setProperty("clkCtrl", (unsigned long long)rd32(ACP_WOV_CLK_CTRL), 32);
-    setProperty("miscCtrl", (unsigned long long)rd32(ACP_WOV_MISC_CTRL), 32);
+    fLastPublishNs = uptimeNs();
+    if (fBase) {
+        fLastDmaEnable = rd32(ACP_WOV_PDM_DMA_ENABLE);
+    }
+    setProperty("running",     (bool)fRunning);
+    setProperty("writeBytes",  (unsigned long long)fWriteBytes, 64);
+    setProperty("lastLinear",  (unsigned long long)fLastLinear, 64);
+    setProperty("dmaEnable",   (unsigned long long)fLastDmaEnable, 32);
+    setProperty("ticks",       (unsigned long long)fTicks, 32);
+    setProperty("stallTicks",  (unsigned long long)fStallTicks, 32);
+    setProperty("overruns",    (unsigned long long)fOverruns, 32);
+    if (fBase) {
+        setProperty("linearNow", linearNow(), 64);
+        setProperty("ringAddr",  (unsigned long long)rd32(ACP_WOV_RX_RINGBUFADDR), 32);
+        setProperty("ringSize",  (unsigned long long)rd32(ACP_WOV_RX_RINGBUFSIZE), 32);
+        setProperty("atuBase",   (unsigned long long)rd32(ACPAXI2AXI_ATU_BASE_ADDR_GRP_1), 32);
+        setProperty("atuPage",   (unsigned long long)rd32(ACPAXI2AXI_ATU_PAGE_SIZE_GRP_1), 32);
+        setProperty("atuCtrl",   (unsigned long long)rd32(ACPAXI2AXI_ATU_CTRL), 32);
+        setProperty("clkCtrl",   (unsigned long long)rd32(ACP_WOV_CLK_CTRL), 32);
+        setProperty("miscCtrl",  (unsigned long long)rd32(ACP_WOV_MISC_CTRL), 32);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* IOCommandGate 分发                                                  */
+/* ------------------------------------------------------------------ */
+
+enum GateOp {
+    kGateStart = 1,
+    kGateStop,
+    kGateArm,
+    kGateRing,
+    kGateSnap,
+    kGateStatus,
+    kGatePublish,
+};
+
+IOReturn ACPCapture::gateDispatch(OSObject *owner, void *arg0, void *arg1, void *arg2, void *arg3)
+{
+    (void)arg2; (void)arg3;
+    ACPCapture *self = OSDynamicCast(ACPCapture, owner);
+    if (!self) return kIOReturnBadArgument;
+
+    GateOp op = (GateOp)(uintptr_t)arg0;
+    switch (op) {
+    case kGateStart:   return self->startCaptureLocked();
+    case kGateStop:    return self->stopCaptureLocked();
+    case kGateArm:     return self->programPteLocked();
+    case kGateRing:    return self->ringOnlyLocked();
+    case kGateSnap:    return self->snapshotRingLocked();
+    case kGatePublish: self->publishStatusLocked(); return kIOReturnSuccess;
+    case kGateStatus: {
+        StatusSnapshot *out = (StatusSnapshot *)arg1;
+        if (!out) return kIOReturnBadArgument;
+        out->writeBytes = self->fWriteBytes;
+        out->lastLinear = self->fLastLinear;
+        out->dmaEnable  = self->fLastDmaEnable;
+        /* 热路径节流：空闲查询（如 acpcap --status）或距上次发布 >= 2 秒时才刷 IORegistry */
+        UInt64 now = self->uptimeNs();
+        if (!self->fRunning || now - self->fLastPublishNs >= kPublishPeriodNs) {
+            self->publishStatusLocked();
+            out->dmaEnable = self->fLastDmaEnable;
+        }
+        return kIOReturnSuccess;
+    }
+    default:
+        return kIOReturnUnsupported;
+    }
+}
+
+IOReturn ACPCapture::startCaptureGated()
+{
+    return fGate ? fGate->runAction(gateDispatch, (void *)(uintptr_t)kGateStart) : kIOReturnNotReady;
+}
+
+IOReturn ACPCapture::stopCaptureGated()
+{
+    return fGate ? fGate->runAction(gateDispatch, (void *)(uintptr_t)kGateStop) : kIOReturnSuccess;
+}
+
+IOReturn ACPCapture::programPteGated()
+{
+    return fGate ? fGate->runAction(gateDispatch, (void *)(uintptr_t)kGateArm) : kIOReturnNotReady;
+}
+
+IOReturn ACPCapture::ringOnlyGated()
+{
+    return fGate ? fGate->runAction(gateDispatch, (void *)(uintptr_t)kGateRing) : kIOReturnNotReady;
+}
+
+IOReturn ACPCapture::snapshotRingGated()
+{
+    return fGate ? fGate->runAction(gateDispatch, (void *)(uintptr_t)kGateSnap) : kIOReturnNotReady;
+}
+
+IOReturn ACPCapture::publishStatusGated()
+{
+    return fGate ? fGate->runAction(gateDispatch, (void *)(uintptr_t)kGatePublish) : kIOReturnNotReady;
+}
+
+IOReturn ACPCapture::getStatusGated(StatusSnapshot *out)
+{
+    if (!out) return kIOReturnBadArgument;
+    if (!fGate) {
+        out->writeBytes = fWriteBytes;
+        out->lastLinear = fLastLinear;
+        out->dmaEnable  = fLastDmaEnable;
+        return kIOReturnSuccess;
+    }
+    return fGate->runAction(gateDispatch, (void *)(uintptr_t)kGateStatus, out);
+}
+
+/* ------------------------------------------------------------------ */
+/* 生命周期                                                            */
+/* ------------------------------------------------------------------ */
+
+bool ACPCapture::init(OSDictionary *dict)
+{
+    if (!IOService::init(dict)) return false;
+    return true;
 }
 
 bool ACPCapture::start(IOService *provider)
@@ -376,14 +564,14 @@ bool ACPCapture::start(IOService *provider)
     if (!mem) { LOG("没有 BAR0"); return false; }
     fBarLen = mem->getLength();
 
-    /* ★ 这里刻意什么都不做：不 enable memory、不 map、不申请内存、不建定时器。
-       所有硬件动作都由用户态一步一步触发（--init / --arm / --ring / 录制），
-       这样开机绝不会因为本 kext 而复位。 */
+    /* ★ 保持绝对惰性：不 enable memory、不 map、不申请内存、不建定时器。
+       所有硬件动作都由用户态触发，开机绝不引起硬件复位。 */
     setProperty("state", "loaded");
+    setProperty("driverVersion", "0.2.0");
     PUB32("stage", 0);
     PUB32("revision", fPci->configRead8(kIOPCIConfigRevisionID));
     PUB64("barLen", fBarLen);
-    LOG("start(): 仅加载，未碰硬件（BAR0 len=0x%llX）", (unsigned long long)fBarLen);
+    LOG("start() v0.2.0: 仅加载，未碰硬件（BAR0 len=0x%llX）", (unsigned long long)fBarLen);
     registerService();
     return true;
 }
@@ -400,6 +588,14 @@ IOReturn ACPCapture::initHardware()
     }
     if (!fWorkLoop) { LOG("拿不到 workloop"); return kIOReturnNoResources; }
 
+    fGate = IOCommandGate::commandGate(this);
+    if (!fGate) { LOG("IOCommandGate 创建失败"); return kIOReturnNoMemory; }
+    if (fWorkLoop->addEventSource(fGate) != kIOReturnSuccess) {
+        LOG("IOCommandGate 加入 workloop 失败");
+        fGate->release(); fGate = nullptr;
+        return kIOReturnNoResources;
+    }
+
     fTimer = IOTimerEventSource::timerEventSource(this,
                  OSMemberFunctionCast(IOTimerEventSource::Action,
                                       this, &ACPCapture::timerTick));
@@ -413,18 +609,23 @@ IOReturn ACPCapture::initHardware()
 
     fInited = true;
     setProperty("state", "inited");
-    LOG("initHardware(): BAR 已映射、DMA 缓冲 %u B、软件环 %u B",
+    publishStatusGated();
+    LOG("initHardware() v0.2.0: BAR 已映射、DMA 缓冲 %u B、软件环 %u B",
         (unsigned)kRingBytes, (unsigned)kCapBytes);
     return kIOReturnSuccess;
 }
 
 void ACPCapture::stop(IOService *provider)
 {
-    stopCapture();
+    stopCaptureGated();
     if (fTimer) {
         fTimer->disable();
         if (fWorkLoop) fWorkLoop->removeEventSource(fTimer);
         fTimer->release(); fTimer = nullptr;
+    }
+    if (fGate) {
+        if (fWorkLoop) fWorkLoop->removeEventSource(fGate);
+        fGate->release(); fGate = nullptr;
     }
     if (fWorkLoop && fOwnWL) { fWorkLoop->release(); }
     fWorkLoop = nullptr; fOwnWL = false;
@@ -486,6 +687,7 @@ IOReturn ACPCaptureUserClient::externalMethod(uint32_t selector,
                                               IOExternalMethodDispatch *dispatch,
                                               OSObject *target, void *reference)
 {
+    (void)dispatch; (void)target; (void)reference;
     if (!fProvider) return kIOReturnNotOpen;
 
     if (selector == kMethodInit) return fProvider->initHardware();
@@ -495,28 +697,29 @@ IOReturn ACPCaptureUserClient::externalMethod(uint32_t selector,
     switch (selector) {
     case kMethodGetStatus: {
         if (args->scalarOutputCount < 4) return kIOReturnBadArgument;
-        UInt64 wb = fProvider->writeBytes();
-        args->scalarOutput[0] = (UInt64)(UInt32)(wb & 0xFFFFFFFFu);
-        args->scalarOutput[1] = (UInt64)(UInt32)(wb >> 32);
-        args->scalarOutput[2] = fProvider->lastLinear();
-        args->scalarOutput[3] = fProvider->dmaEnable();
-        fProvider->publishStatus();
+        StatusSnapshot snap = { 0, 0, 0, false };
+        IOReturn r = fProvider->getStatusGated(&snap);
+        if (r != kIOReturnSuccess) return r;
+        args->scalarOutput[0] = (UInt64)(UInt32)(snap.writeBytes & 0xFFFFFFFFu);
+        args->scalarOutput[1] = (UInt64)(UInt32)(snap.writeBytes >> 32);
+        args->scalarOutput[2] = snap.lastLinear;
+        args->scalarOutput[3] = snap.dmaEnable;
         return kIOReturnSuccess;
     }
-    case kMethodReset: {
-        /* 只重置软件环指针；采集继续 */
+    case kMethodReset:
         return kIOReturnSuccess;
-    }
     case kMethodStart:
-        return fProvider->startCapture();
+        return fProvider->startCaptureGated();
     case kMethodStop:
-        return fProvider->stopCapture();
+        return fProvider->stopCaptureGated();
     case kMethodArm:
-        return fProvider->programPte();
+        return fProvider->programPteGated();
     case kMethodRing:
-        return fProvider->ringOnly();
+        return fProvider->ringOnlyGated();
     case kMethodSnap:
-        return fProvider->snapshotRing();
+        return fProvider->snapshotRingGated();
+    case kMethodPublish:
+        return fProvider->publishStatusGated();
     case kMethodInfo: {
         if (args->scalarOutputCount < 3) return kIOReturnBadArgument;
         args->scalarOutput[0] = kRingBytes;

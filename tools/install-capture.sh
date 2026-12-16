@@ -2,7 +2,8 @@
 # install-capture.sh — 把采集驱动 ACPCapture.kext 装进 OpenCore（Phase 1）
 #
 # 用法：
-#   sudo ./install-capture.sh            # 安装（自动挂载 ESP、备份 config、ocvalidate）
+#   sudo ./install-capture.sh            # 安装（自动挂载 ESP、备份 config 与旧 kext、ocvalidate）
+#   sudo ./install-capture.sh rollback   # 恢复最近一次安装前的 config 与旧 kext
 #   sudo ./install-capture.sh uninstall  # 卸载（移除条目与 kext 目录）
 #   sudo ./install-capture.sh status     # 只看当前状态
 #
@@ -16,6 +17,7 @@ KEXT_SRC="$HERE/../capture/ACPCapture.kext"
 OCDIR="$ESP/EFI/OC"
 CFG="$OCDIR/config.plist"
 KEXT_NAME="ACPCapture.kext"
+BK_DIR="$HERE/backup"
 OCVALIDATE="${OCVALIDATE:-$HERE/../../oc-release/Utilities/ocvalidate/ocvalidate}"
 
 red()  { printf '\033[31m%s\033[0m\n' "$*"; }
@@ -76,8 +78,13 @@ install_probe() {
     [ -f "$KEXT_SRC/Contents/MacOS/ACPCapture" ] || die "$KEXT_NAME 里没有可执行文件"
 
     local ts; ts=$(date +%Y%m%d-%H%M%S)
+    mkdir -p "$BK_DIR/$ts"
     cp -p "$CFG" "$CFG.bak-acpcapture-$ts"
-    ylw "已备份 config.plist.bak-acpcapture-$ts"
+    cp -p "$CFG" "$BK_DIR/$ts/config.plist"
+    if [ -d "$OCDIR/Kexts/$KEXT_NAME" ]; then
+        cp -R "$OCDIR/Kexts/$KEXT_NAME" "$BK_DIR/$ts/$KEXT_NAME"
+    fi
+    ylw "已备份 config.plist 与旧 kext -> $BK_DIR/$ts"
 
     rm -rf "$OCDIR/Kexts/$KEXT_NAME"
     mkdir -p "$OCDIR/Kexts"
@@ -144,11 +151,25 @@ PY
     grn "已卸载（备份 config.plist.bak-acpcapture-rm-${ts}）"
 }
 
+rollback_probe() {
+    local last
+    last="$(ls -dt "$BK_DIR"/* 2>/dev/null | head -1 || true)"
+    [ -n "$last" ] && [ -f "$last/config.plist" ] || die "在 ${BK_DIR} 下找不到可回滚的备份"
+    cp -p "$last/config.plist" "$CFG"
+    rm -rf "$OCDIR/Kexts/$KEXT_NAME"
+    if [ -d "$last/$KEXT_NAME" ]; then
+        cp -R "$last/$KEXT_NAME" "$OCDIR/Kexts/$KEXT_NAME"
+    fi
+    validate || die "回滚后校验失败，请检查 $CFG"
+    grn "已回滚至 ${last}（重启后生效）"
+}
+
 usage() {
     cat <<EOF
-用法：sudo $0 [install|uninstall|status]
+用法：sudo $0 [install|rollback|uninstall|status]
 
-  install    （默认）把 ACPCapture.kext 装进 OpenCore
+  install    （默认）把 ACPCapture.kext 装进 OpenCore（自动备份）
+  rollback   回滚到最近一次安装前的 config.plist 与旧 kext
   uninstall  移除条目与 kext 目录
   status     只看当前状态，不改任何东西
 EOF
@@ -159,6 +180,7 @@ echo "参数：共 $# 个 [${*:-无}]"
 case "${1:-}" in
     "")                install_probe ;;
     install)           install_probe ;;
+    rollback)          rollback_probe ;;
     uninstall|remove)  uninstall_probe ;;
     status|show)       status ;;
     -h|--help|help)    usage ;;
