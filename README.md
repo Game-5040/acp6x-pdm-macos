@@ -1,7 +1,7 @@
 # ACP6x PDM Microphone for macOS
 
 
-> **Prebuilt binaries:** [`acp6x-pdm-1.0.0.zip`](https://github.com/Game-5040/acp6x-pdm-macos/releases/download/v1.0.0/acp6x-pdm-1.0.0.zip) — `ACPCapture.kext` + `ACPMicPlugin.driver` + `INSTALL.md`.
+> **Prebuilt binaries:** [`acp6x-pdm-1.1.0.zip`](https://github.com/Game-5040/acp6x-pdm-macos/releases/download/v1.1.0/acp6x-pdm-1.1.0.zip) — `ACPCapture.kext` (v0.2.0) + `ACPMicPlugin.driver` (dual-mic GSC + MCRA-2) + `INSTALL.md`.
 
 **English** | [简体中文](README.zh-CN.md)
 

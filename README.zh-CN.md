@@ -1,7 +1,7 @@
 # macOS 的 ACP6x PDM 内置麦克风驱动
 
 
-> **不想自己编译：** 下载 [`acp6x-pdm-1.0.0.zip`](https://github.com/Game-5040/acp6x-pdm-macos/releases/download/v1.0.0/acp6x-pdm-1.0.0.zip)，内含 `ACPCapture.kext`、`ACPMicPlugin.driver` 与安装说明 `INSTALL.md`。
+> **不想自己编译：** 下载 [`acp6x-pdm-1.1.0.zip`](https://github.com/Game-5040/acp6x-pdm-macos/releases/download/v1.1.0/acp6x-pdm-1.1.0.zip)，内含 `ACPCapture.kext`（v0.2.0）、`ACPMicPlugin.driver`（双麦波束成形 + MCRA-2 底噪）与安装说明 `INSTALL.md`。
 
 [English](README.md) | **简体中文**
 
