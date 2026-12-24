@@ -95,6 +95,7 @@ public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     bool init(OSDictionary *dict = nullptr) override;
+    IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
 
     /* 经 IOCommandGate 串行化的对外入口 */
     IOReturn initHardware();
@@ -131,14 +132,18 @@ private:
     UInt32 fStallTicks     = 0;
     UInt32 fOverruns       = 0;
     UInt32 fLastDmaEnable  = 0;
+    UInt32 fSleepCount     = 0;
+    UInt32 fWakeCount      = 0;
     bool   fRunning        = false;
     bool   fInited         = false;
+    bool   fResumeAfterWake = false;
 
     UInt32   rd32(UInt32 off) const;
     void     wr32(UInt32 off, UInt32 val);
     UInt64   linearNow() const;
     UInt64   uptimeNs() const;
     bool     powerOnAndSetup();
+    void     ensureAcpPoweredOn();
     IOReturn programPteLocked();
     IOReturn ringOnlyLocked();
     IOReturn enableDmaLocked();
@@ -199,6 +204,40 @@ UInt64 ACPCapture::uptimeNs() const
 /* 硬件操作（调用者均处于 fWorkLoop / fGate 串行上下文）               */
 /* ------------------------------------------------------------------ */
 
+void ACPCapture::ensureAcpPoweredOn()
+{
+    if (!fBase) return;
+    if (fPci) {
+        fPci->setMemoryEnable(true);
+        fPci->setBusMasterEnable(true);
+    }
+    IOSleep(10);
+    UInt32 pg = rd32(ACP_PGFSM_STATUS);
+    if (pg == 0xFFFFFFFFu && fPci) {
+        fPci->setMemoryEnable(true);
+        fPci->setBusMasterEnable(true);
+        IOSleep(10);
+        pg = rd32(ACP_PGFSM_STATUS);
+    }
+    if (pg != 0xFFFFFFFFu && (pg & ACP_PGFSM_STATUS_MASK) != ACP_POWERED_ON) {
+        wr32(ACP_PGFSM_CONTROL, ACP_PGFSM_CNTL_POWER_ON_MASK);
+        for (int i = 0; i < 50; i++) {
+            if ((rd32(ACP_PGFSM_STATUS) & ACP_PGFSM_STATUS_MASK) == ACP_POWERED_ON) break;
+            IOSleep(1);
+        }
+        wr32(ACP_SOFT_RESET, 1);
+        for (int i = 0; i < 20; i++) {
+            if (rd32(ACP_SOFT_RESET) & (1u << 16)) break;
+            IOSleep(1);
+        }
+        wr32(ACP_SOFT_RESET, 0);
+        for (int i = 0; i < 20; i++) {
+            if ((rd32(ACP_SOFT_RESET) & (1u << 16)) == 0) break;
+            IOSleep(1);
+        }
+    }
+}
+
 bool ACPCapture::powerOnAndSetup()
 {
     fPci->setMemoryEnable(true);
@@ -207,6 +246,7 @@ bool ACPCapture::powerOnAndSetup()
     fMap = fPci->mapDeviceMemoryWithIndex(0, kIOMapAnywhere);
     if (!fMap) { LOG("mapDeviceMemoryWithIndex 失败"); return false; }
     fBase = (volatile UInt8 *)fMap->getVirtualAddress();
+    ensureAcpPoweredOn();
 
     fDmaBuf = IOBufferMemoryDescriptor::withOptions(
                   kIOMemoryPhysicallyContiguous | kIOMemoryUnshared,
@@ -566,14 +606,55 @@ bool ACPCapture::start(IOService *provider)
 
     /* ★ 保持绝对惰性：不 enable memory、不 map、不申请内存、不建定时器。
        所有硬件动作都由用户态触发，开机绝不引起硬件复位。 */
+    static IOPMPowerState kAcpPowerStates[2] = {
+        { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
+    };
+    PMinit();
+    provider->joinPMtree(this);
+    registerPowerDriver(this, kAcpPowerStates, 2);
+
     setProperty("state", "loaded");
-    setProperty("driverVersion", "0.2.0");
+    setProperty("driverVersion", "0.2.3");
     PUB32("stage", 0);
+    PUB32("sleepCount", 0);
+    PUB32("wakeCount", 0);
     PUB32("revision", fPci->configRead8(kIOPCIConfigRevisionID));
     PUB64("barLen", fBarLen);
-    LOG("start() v0.2.0: 仅加载，未碰硬件（BAR0 len=0x%llX）", (unsigned long long)fBarLen);
+    LOG("start() v0.2.3: 仅加载，未碰硬件（BAR0 len=0x%llX）", (unsigned long long)fBarLen);
     registerService();
     return true;
+}
+
+IOReturn ACPCapture::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
+{
+    (void)whatDevice;
+    if (powerStateOrdinal == 0) {
+        fSleepCount++;
+        if (fInited) {
+            fResumeAfterWake = fRunning;
+            if (fRunning) {
+                stopCaptureGated();
+            }
+            if (fPci) {
+                fPci->setBusMasterEnable(false);
+            }
+        }
+        PUB32("sleepCount", fSleepCount);
+    } else {
+        fWakeCount++;
+        if (fInited) {
+            ensureAcpPoweredOn();
+            if (fResumeAfterWake) {
+                fResumeAfterWake = false;
+                startCaptureGated();
+            } else {
+                publishStatusGated();
+            }
+        }
+        PUB32("wakeCount", fWakeCount);
+    }
+    return kIOPMAckImplied;
 }
 
 IOReturn ACPCapture::initHardware()
@@ -618,6 +699,7 @@ IOReturn ACPCapture::initHardware()
 void ACPCapture::stop(IOService *provider)
 {
     stopCaptureGated();
+    PMstop();
     if (fTimer) {
         fTimer->disable();
         if (fWorkLoop) fWorkLoop->removeEventSource(fTimer);

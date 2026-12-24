@@ -82,7 +82,7 @@ struct ACPKmodInfo kmod_info = {
   1,                       // info_version (KMOD_INFO_VERSION)
   0xffffffffu,             // id
   "com.shang.driver.ACPCapture",   // name
-  "0.2.0",                 // version
+  "0.2.3",                 // version
   -1,                      // reference_count
   nullptr,                 // reference_list
   0,                       // address  (加载时由内核填)
