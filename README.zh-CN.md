@@ -1,7 +1,8 @@
 # macOS 的 ACP6x PDM 内置麦克风驱动
 
 
-> **不想自己编译：** 下载 [`acp6x-pdm-1.1.0.zip`](https://github.com/Game-5040/acp6x-pdm-macos/releases/download/v1.1.0/acp6x-pdm-1.1.0.zip)，内含 `ACPCapture.kext`（v0.2.0）、`ACPMicPlugin.driver`（双麦波束成形 + MCRA-2 底噪）与安装说明 `INSTALL.md`。
+> **不想自己编译：** 下载 [`acp6x-pdm-1.1.0.zip`](https://github.com/Game-5040/acp6x-pdm-macos/releases/download/v1.1.0/acp6x-pdm-1.1.0.zip)，内含 `ACPCapture.kext`（v0.2.0）、`ACPMicPlugin.driver`（双麦波束成形 + MCRA-2 底噪）与安装说明 `INSTALL.md`。  
+> **最新源码（`main`）：** `ACPCapture.kext` **v0.2.3** 已新增完整的 **S0ix / Deep Idle 睡醒恢复**（`setPowerState` + `ensureAcpPoweredOn()`）；如使用 macOS S0ix 睡眠，建议直接在 `capture/` 下运行 `./build.sh` 编译最新版。
 
 [English](README.md) | **简体中文**
 
@@ -22,7 +23,7 @@
 | macOS 听写 / 输入法语音 | ✅ 可用 |
 | 双麦波束成形 / 稳健底噪估计与降噪 | ✅ 可用（频域 GSC + 复相干后置滤波 + 双窗 MCRA-2，每块 ~15 µs） |
 | 硬件 AEC（回声消除） | ❌ 未实现（通话软件开启 `VoiceProcessingIO` 即可） |
-| 睡眠唤醒后自动重连 | ⚠️ 唤醒后需要重新打开设备（`StopIO` / `StartIO` 会重新上膛） |
+| 睡眠唤醒恢复（S0ix / Deep Idle） | ✅ 可用（`ACPCapture.kext` v0.2.3：睡前停 DMA 清 BME，醒后自动恢复 PGFSM/软复位并续录；已配合 [`s0ix-sleep-macos`](https://github.com/Game-5040/s0ix-sleep-macos) v2.10.0 连续合盖/开盖验证） |
 
 不需要苹果开发者账号，不需要 Xcode，也不需要 DriverKit 授权：全部用 Command Line Tools + `clang` 就能编。
 
@@ -74,7 +75,11 @@ cd plugin && ./build.sh && sudo ./install.sh
 
 两个 `install-*.sh` 会做这些事：备份 `config.plist` 与旧版 kext → 拷贝 kext 到 `EFI/OC/Kexts/` 并**逐文件校验大小**（FAT 上丢文件是常见事故）→ 在 `Kernel → Add` 里加/删条目 → `plutil -lint` + `ocvalidate` 校验，失败自动回滚（`install-capture.sh` 同时支持 `rollback` 一键回退）。
 
-`ACPCapture.kext` v0.2.0 保持 `start()` 绝对惰性（开机不碰硬件），新增 `IOCommandGate` 串行化控制与定时器回调、64 位 `LINEARPOSITIONCNTR` 防撕裂读、8 字节立体声帧对齐、定时器空拍必续期（防偶发停摆），以及 `GetStatus` 热路径 2 秒节流发布 IORegistry 属性。
+`ACPCapture.kext` **v0.2.3** 保持 `start()` 绝对惰性（开机不碰硬件），通过 `IOCommandGate` 串行化控制与定时器回调，采用 64 位 `LINEARPOSITIONCNTR` 防撕裂读、8 字节立体声帧对齐、定时器空拍必续期（防偶发停摆）、`GetStatus` 热路径 2 秒节流发布 IORegistry 属性，并已接入 IOKit PM 树（`setPowerState`）完整支持 **S0ix / Deep Idle** 睡醒恢复：
+
+- **入睡（`powerStateOrdinal == 0`）**：自动停止运行中的 PDM DMA、记录睡前采集状态，并清除 PCI Bus Master Enable（`setBusMasterEnable(false)`），避免 ACP 阻塞平台 S0ix 睡眠（SMU `ACP=0`）。
+- **唤醒（`powerStateOrdinal == 1`）与首次惰性初始化**：统一执行 `ensureAcpPoweredOn()`（重新打开 PCI MSE/BME、检测 `ACP_PGFSM_STATUS`，掉电时走 PGFSM 上电 + `ACP_SOFT_RESET` 脉冲），若睡前正在采集则自动恢复，并在 IORegistry 发布 `sleepCount` / `wakeCount`。
+- **配合 [`s0ix-sleep-macos`](https://github.com/Game-5040/s0ix-sleep-macos) 使用**：保持默认的 `kern.s0halt_acpd3=0`（避免在已初始化的 `ACPCapture` 底层强切 PCI D3hot）；已在 HP OMEN 16（`8F06`、`SleepHalt` v2.10.0）连续合盖/开盖睡醒后实测麦克风完全存活。
 
 如果你不用 OpenCore，就自己把 `ACPCapture.kext` 注入内核（需要 `_kmod_info`，见下文）。
 
@@ -254,6 +259,11 @@ KmodInfo kmod_info = { /* … */ };
 - Linux `sound/soc/amd/ps/ps-pdm-dma.c` 与 `include/sound/acp63_chip_offset_byte.h` —— 寄存器序列
 - [`shubhambanekar/LatSOFAudio`](https://github.com/shubhambanekar/LatSOFAudio) —— HAL 插件结构与 Siri `'imic'` 门槛的分析
 - [`DexterSLamb/CmlSOFAudio`](https://github.com/DexterSLamb/CmlSOFAudio) —— kext 用 `IODMACommand` + 用户态 `IOConnectMapMemory64` 的写法
+
+## 相关项目
+
+- HP OMEN 16（`8F06` · Ryzen 9 9955HX + RTX 5070）黑苹果完整工程档案：[`Game-5040/hackintosh-hp-8f06-macos26`](https://github.com/Game-5040/hackintosh-hp-8f06-macos26)
+- macOS S0ix / Deep Idle 现代待机睡眠方案（`SleepHalt.kext` v2.10.0，`< 10 W` 真 32 核 CC6）：[`Game-5040/s0ix-sleep-macos`](https://github.com/Game-5040/s0ix-sleep-macos)
 
 ## 许可
 

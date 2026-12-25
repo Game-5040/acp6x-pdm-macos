@@ -1,7 +1,8 @@
 # ACP6x PDM Microphone for macOS
 
 
-> **Prebuilt binaries:** [`acp6x-pdm-1.1.0.zip`](https://github.com/Game-5040/acp6x-pdm-macos/releases/download/v1.1.0/acp6x-pdm-1.1.0.zip) — `ACPCapture.kext` (v0.2.0) + `ACPMicPlugin.driver` (dual-mic GSC + MCRA-2) + `INSTALL.md`.
+> **Prebuilt binaries:** [`acp6x-pdm-1.1.0.zip`](https://github.com/Game-5040/acp6x-pdm-macos/releases/download/v1.1.0/acp6x-pdm-1.1.0.zip) — `ACPCapture.kext` (v0.2.0) + `ACPMicPlugin.driver` (dual-mic GSC + MCRA-2) + `INSTALL.md`.  
+> **Latest source (`main`):** `ACPCapture.kext` **v0.2.3** adds full **S0ix / Deep Idle sleep & wake recovery** (`setPowerState` + `ensureAcpPoweredOn()`); build from `capture/` with `./build.sh` if you use macOS S0ix sleep.
 
 **English** | [简体中文](README.zh-CN.md)
 
@@ -20,7 +21,7 @@ Tested on an **HP OMEN 16-ap1xxx** (board `8F06`, Ryzen 9 9955HX, RTX 5070 Lapto
 | macOS Dictation | ✅ works |
 | Dual-mic beamforming & noise suppression | ✅ works (GSC + coherence post-filter + MCRA-2 noise floor, ~15 µs/block) |
 | Hardware AEC | ❌ not implemented (use `VoiceProcessingIO` in apps) |
-| Sleep/wake re-arm | ⚠️ re-open the device after wake (`StopIO`/`StartIO` re-arms it) |
+| Sleep/wake recovery (S0ix / Deep Idle) | ✅ works (`ACPCapture.kext` v0.2.3: stops DMA & clears BME on sleep, restores PGFSM/reset & resumes on wake; verified with [`s0ix-sleep-macos`](https://github.com/Game-5040/s0ix-sleep-macos) v2.10.0) |
 
 No Apple developer account, no Xcode and no DriverKit entitlement are needed: everything builds with
 the Command Line Tools and `clang`.
@@ -72,10 +73,22 @@ Under OpenCore, `tools/install-capture.sh` adds `Kexts/ACPCapture.kext` plus the
 validating with `ocvalidate`, and supporting `sudo ./tools/install-capture.sh rollback`). If you
 use a different bootloader, inject `ACPCapture.kext` yourself.
 
-`ACPCapture.kext` v0.2.0 keeps `start()` strictly lazy (zero hardware register access at boot),
+`ACPCapture.kext` **v0.2.3** keeps `start()` strictly lazy (zero hardware register access at boot),
 serializes control/timer paths with `IOCommandGate`, uses tear-free 64-bit `LINEARPOSITIONCNTR`
-reads with 8-byte stereo frame alignment, always re-arms the 10 ms timer on stalled ticks, and
-throttles IORegistry status publishing on the hot `GetStatus` path.
+reads with 8-byte stereo frame alignment, always re-arms the 10 ms timer on stalled ticks,
+throttles IORegistry status publishing on the hot `GetStatus` path, and joins the IOKit PM tree
+(`setPowerState`) to cleanly survive **S0ix / Deep Idle** sleep cycles:
+
+- **On sleep (`powerStateOrdinal == 0`)**: stops PDM DMA if running, remembers active capture state,
+  and clears PCI Bus Master Enable (`setBusMasterEnable(false)`) so ACP reports idle to the SMU.
+- **On wake (`powerStateOrdinal == 1`) & lazy first init**: runs `ensureAcpPoweredOn()` (re-enables
+  PCI MSE/BME, checks `ACP_PGFSM_STATUS`, executes the PGFSM power-on + `ACP_SOFT_RESET` sequence if
+  powered down) and automatically resumes capture if it was running before sleep (`sleepCount` /
+  `wakeCount` are exposed in IORegistry).
+- **Pairing with [`s0ix-sleep-macos`](https://github.com/Game-5040/s0ix-sleep-macos)**: keep
+  `kern.s0halt_acpd3=0` (default) so `SleepHalt` does not force PCI D3hot underneath an already
+  initialized `ACPCapture` instance; verified across consecutive lid-close/open cycles on HP OMEN 16
+  (`8F06`, `SleepHalt` v2.10.0).
 
 Quick check without booting anything special:
 
@@ -196,6 +209,11 @@ Prior art that made this possible:
   and the analysis of Siri's `'imic'` gate.
 - [`DexterSLamb/CmlSOFAudio`](https://github.com/DexterSLamb/CmlSOFAudio) — the kext
   `IODMACommand` + `IOConnectMapMemory64` pattern.
+
+## Related projects
+
+- Complete HP OMEN 16 (`8F06`, Ryzen 9 9955HX + RTX 5070) Hackintosh archive: [`Game-5040/hackintosh-hp-8f06-macos26`](https://github.com/Game-5040/hackintosh-hp-8f06-macos26)
+- macOS S0ix / Deep Idle sleep (`SleepHalt.kext` v2.10.0, `< 10 W` true 32-core CC6): [`Game-5040/s0ix-sleep-macos`](https://github.com/Game-5040/s0ix-sleep-macos)
 
 ## License
 
